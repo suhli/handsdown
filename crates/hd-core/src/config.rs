@@ -1,0 +1,535 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffViewMode {
+    #[default]
+    SideBySide,
+    Unified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyContext {
+    #[default]
+    Global,
+    Editor,
+    Terminal,
+    Git,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindingRule {
+    pub action: String,
+    pub keystroke: String,
+    pub context: KeyContext,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindingConflict {
+    pub keystroke: String,
+    pub context: KeyContext,
+    pub actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ShellKind {
+    PowerShell,
+    Pwsh,
+    Cmd,
+    Wsl { distro: String },
+    Bash,
+    Zsh,
+    Fish,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: ShellKind,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub initial_cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormatterRule {
+    pub language: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_true")]
+    pub stdin: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    pub theme: ThemePreference,
+    pub ui_font_family: String,
+    pub ui_font_size: f32,
+    pub mono_font_family: String,
+    pub mono_font_size: f32,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::Dark,
+            ui_font_family: if cfg!(target_os = "windows") {
+                "Segoe UI".to_string()
+            } else if cfg!(target_os = "macos") {
+                ".AppleSystemUIFont".to_string()
+            } else {
+                "Inter".to_string()
+            },
+            ui_font_size: 13.0,
+            mono_font_family: if cfg!(target_os = "windows") {
+                "Cascadia Mono".to_string()
+            } else if cfg!(target_os = "macos") {
+                "Menlo".to_string()
+            } else {
+                "JetBrains Mono".to_string()
+            },
+            mono_font_size: 13.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorConfig {
+    pub tab_size: usize,
+    pub insert_spaces: bool,
+    pub word_wrap: bool,
+    pub show_line_numbers: bool,
+    pub show_indent_guides: bool,
+    pub large_file_threshold_mb: u64,
+    pub auto_reload_clean_files: bool,
+    pub format_on_save: bool,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            tab_size: 4,
+            insert_spaces: true,
+            word_wrap: false,
+            show_line_numbers: true,
+            show_indent_guides: true,
+            large_file_threshold_mb: 10,
+            auto_reload_clean_files: true,
+            format_on_save: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalConfig {
+    pub default_profile_id: Option<String>,
+    pub font_family: String,
+    pub font_size: f32,
+    pub scrollback_lines: usize,
+    pub snapshot_max_lines: usize,
+    pub snapshot_max_disk_mb: u64,
+    pub persist_history: bool,
+    pub shell_integration: bool,
+    pub custom_profiles: Vec<TerminalProfile>,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            default_profile_id: None,
+            font_family: AppearanceConfig::default().mono_font_family,
+            font_size: 13.0,
+            scrollback_lines: 10_000,
+            snapshot_max_lines: 2_000,
+            snapshot_max_disk_mb: 50,
+            persist_history: true,
+            shell_integration: true,
+            custom_profiles: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitConfig {
+    pub git_binary: String,
+    pub default_diff_mode: DiffViewMode,
+    pub log_page_size: usize,
+    pub auto_refresh_on_focus: bool,
+    pub confirm_destructive: bool,
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            git_binary: "git".to_string(),
+            default_diff_mode: DiffViewMode::SideBySide,
+            log_page_size: 200,
+            auto_refresh_on_focus: true,
+            confirm_destructive: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchConfig {
+    pub respect_gitignore: bool,
+    pub search_hidden: bool,
+    pub max_results: usize,
+    pub exclude_globs: Vec<String>,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            respect_gitignore: true,
+            search_hidden: false,
+            max_results: 5_000,
+            exclude_globs: vec![
+                ".git/**".to_string(),
+                "node_modules/**".to_string(),
+                "target/**".to_string(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceConfig {
+    pub watcher_debounce_ms: u64,
+    pub max_cached_dirs: usize,
+    pub max_quick_open_files: usize,
+    pub show_diagnostics: bool,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            watcher_debounce_ms: 150,
+            max_cached_dirs: 256,
+            max_quick_open_files: 50_000,
+            show_diagnostics: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub appearance: AppearanceConfig,
+    pub editor: EditorConfig,
+    pub terminal: TerminalConfig,
+    pub git: GitConfig,
+    pub search: SearchConfig,
+    pub performance: PerformanceConfig,
+    pub formatters: Vec<FormatterRule>,
+    pub keybindings: Vec<KeybindingRule>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            appearance: AppearanceConfig::default(),
+            editor: EditorConfig::default(),
+            terminal: TerminalConfig::default(),
+            git: GitConfig::default(),
+            search: SearchConfig::default(),
+            performance: PerformanceConfig::default(),
+            formatters: default_formatters(),
+            keybindings: default_keybindings(),
+        }
+    }
+}
+
+pub fn default_formatters() -> Vec<FormatterRule> {
+    vec![
+        FormatterRule {
+            language: "rust".into(),
+            program: "rustfmt".into(),
+            args: vec!["--edition".into(), "2024".into()],
+            stdin: true,
+            enabled: true,
+        },
+        FormatterRule {
+            language: "typescript".into(),
+            program: "prettier".into(),
+            args: vec!["--stdin-filepath".into(), "{file}".into()],
+            stdin: true,
+            enabled: true,
+        },
+        FormatterRule {
+            language: "javascript".into(),
+            program: "prettier".into(),
+            args: vec!["--stdin-filepath".into(), "{file}".into()],
+            stdin: true,
+            enabled: true,
+        },
+        FormatterRule {
+            language: "python".into(),
+            program: "ruff".into(),
+            args: vec!["format".into(), "--stdin-filename".into(), "{file}".into(), "-".into()],
+            stdin: true,
+            enabled: true,
+        },
+        FormatterRule {
+            language: "go".into(),
+            program: "gofmt".into(),
+            args: vec![],
+            stdin: true,
+            enabled: true,
+        },
+        FormatterRule {
+            language: "cpp".into(),
+            program: "clang-format".into(),
+            args: vec!["--assume-filename={file}".into()],
+            stdin: true,
+            enabled: true,
+        },
+        FormatterRule {
+            language: "bash".into(),
+            program: "shfmt".into(),
+            args: vec![],
+            stdin: true,
+            enabled: true,
+        },
+    ]
+}
+
+pub fn default_keybindings() -> Vec<KeybindingRule> {
+    vec![
+        KeybindingRule {
+            action: "workbench.command_palette".into(),
+            keystroke: "ctrl-shift-p".into(),
+            context: KeyContext::Global,
+            description: "Open Command Palette".into(),
+        },
+        KeybindingRule {
+            action: "workbench.quick_open".into(),
+            keystroke: "ctrl-p".into(),
+            context: KeyContext::Global,
+            description: "Quick Open File".into(),
+        },
+        KeybindingRule {
+            action: "workbench.global_search".into(),
+            keystroke: "ctrl-shift-f".into(),
+            context: KeyContext::Global,
+            description: "Global Search".into(),
+        },
+        KeybindingRule {
+            action: "workbench.toggle_terminal".into(),
+            keystroke: "ctrl-`".into(),
+            context: KeyContext::Global,
+            description: "Toggle Terminal Panel".into(),
+        },
+        KeybindingRule {
+            action: "workbench.toggle_git".into(),
+            keystroke: "ctrl-shift-g".into(),
+            context: KeyContext::Global,
+            description: "Focus Git Panel".into(),
+        },
+        KeybindingRule {
+            action: "workbench.switch_workspace".into(),
+            keystroke: "ctrl-alt-w".into(),
+            context: KeyContext::Global,
+            description: "Switch Workspace".into(),
+        },
+        KeybindingRule {
+            action: "editor.save".into(),
+            keystroke: "ctrl-s".into(),
+            context: KeyContext::Editor,
+            description: "Save Active File".into(),
+        },
+        KeybindingRule {
+            action: "editor.find".into(),
+            keystroke: "ctrl-f".into(),
+            context: KeyContext::Editor,
+            description: "Find in File".into(),
+        },
+        KeybindingRule {
+            action: "editor.goto_line".into(),
+            keystroke: "ctrl-g".into(),
+            context: KeyContext::Editor,
+            description: "Go to Line".into(),
+        },
+        KeybindingRule {
+            action: "editor.format".into(),
+            keystroke: "shift-alt-f".into(),
+            context: KeyContext::Editor,
+            description: "Format Document".into(),
+        },
+        KeybindingRule {
+            action: "terminal.copy_or_interrupt".into(),
+            keystroke: "ctrl-c".into(),
+            context: KeyContext::Terminal,
+            description: "Copy selection, or send SIGINT when no selection".into(),
+        },
+        KeybindingRule {
+            action: "terminal.paste".into(),
+            keystroke: "ctrl-v".into(),
+            context: KeyContext::Terminal,
+            description: "Paste into Terminal".into(),
+        },
+        KeybindingRule {
+            action: "terminal.force_copy".into(),
+            keystroke: "ctrl-shift-c".into(),
+            context: KeyContext::Terminal,
+            description: "Force Copy from Terminal".into(),
+        },
+        KeybindingRule {
+            action: "terminal.clear_buffer".into(),
+            keystroke: "ctrl-shift-k".into(),
+            context: KeyContext::Terminal,
+            description: "Clear Screen, Scrollback & Saved Snapshot".into(),
+        },
+        KeybindingRule {
+            action: "git.refresh".into(),
+            keystroke: "f5".into(),
+            context: KeyContext::Git,
+            description: "Refresh Git Status".into(),
+        },
+    ]
+}
+
+impl AppConfig {
+    pub fn config_dir() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("handsdown")
+    }
+
+    pub fn data_dir() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("handsdown")
+    }
+
+    pub fn default_config_path() -> PathBuf {
+        Self::config_dir().join("config.toml")
+    }
+
+    pub fn load_or_default(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read config at {}", path.display()))?;
+        let parsed: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse TOML config at {}", path.display()))?;
+        Ok(parsed)
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let content = toml::to_string_pretty(self)?;
+        let tmp_path = path.with_extension("toml.tmp");
+        fs::write(&tmp_path, content)?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    pub fn detect_keybinding_conflicts(&self) -> Vec<KeybindingConflict> {
+        let mut map: HashMap<(KeyContext, String), Vec<String>> = HashMap::new();
+        for rule in &self.keybindings {
+            let norm = rule.keystroke.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            map.entry((rule.context, norm))
+                .or_default()
+                .push(rule.action.clone());
+        }
+        let mut conflicts: Vec<KeybindingConflict> = map
+            .into_iter()
+            .filter(|(_, actions)| actions.len() > 1)
+            .map(|((context, keystroke), actions)| KeybindingConflict {
+                keystroke,
+                context,
+                actions,
+            })
+            .collect();
+        conflicts.sort_by(|a, b| a.keystroke.cmp(&b.keystroke));
+        conflicts
+    }
+
+    pub fn reset_keybindings(&mut self) {
+        self.keybindings = default_keybindings();
+    }
+
+    pub fn formatter_for_language(&self, language: &str) -> Option<&FormatterRule> {
+        self.formatters
+            .iter()
+            .find(|f| f.enabled && f.language.eq_ignore_ascii_case(language))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_roundtrip_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.appearance.theme = ThemePreference::Light;
+        cfg.editor.tab_size = 2;
+        cfg.save_to(&path).unwrap();
+
+        let loaded = AppConfig::load_or_default(&path).unwrap();
+        assert_eq!(loaded.appearance.theme, ThemePreference::Light);
+        assert_eq!(loaded.editor.tab_size, 2);
+        assert!(loaded.detect_keybinding_conflicts().is_empty());
+    }
+
+    #[test]
+    fn detects_keybinding_conflicts() {
+        let mut cfg = AppConfig::default();
+        cfg.keybindings.push(KeybindingRule {
+            action: "custom.dup".into(),
+            keystroke: "CTRL-P".into(),
+            context: KeyContext::Global,
+            description: "Duplicate".into(),
+        });
+        let conflicts = cfg.detect_keybinding_conflicts();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].keystroke, "ctrl-p");
+        assert_eq!(conflicts[0].actions.len(), 2);
+    }
+}

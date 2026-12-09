@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hd-core",
+    "crates/hd-fs",
+    "crates/hd-search",
+    "crates/hd-terminal",
+    "crates/hd-git",
+    "crates/hd-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+authors = ["HandsDown Contributors"]
+
+[workspace.dependencies]
+hd-core = { path = "crates/hd-core" }
+hd-fs = { path = "crates/hd-fs" }
+hd-search = { path = "crates/hd-search" }
+hd-terminal = { path = "crates/hd-terminal" }
+hd-git = { path = "crates/hd-git" }
+
+gpui-kit = { version = "=0.11.0", features = ["tree-sitter-languages"] }
+alacritty_terminal = "0.26"
+portable-pty = "0.9"
+notify = "8"
+ignore = "0.4"
+grep-searcher = "0.1"
+grep-regex = "0.1"
+grep-matcher = "0.1"
+similar = "2"
+ropey = "1"
+memmap2 = "0.9"
+encoding_rs = "0.8"
+nucleo-matcher = "0.3"
+toml = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "io-util", "macros"] }
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+parking_lot = "0.12"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+uuid = { version = "1", features = ["v4", "serde"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

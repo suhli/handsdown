@@ -1,0 +1,26 @@
+[package]
+name = "hd-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "handsdown"
+path = "src/main.rs"
+
+[dependencies]
+hd-core.workspace = true
+hd-fs.workspace = true
+hd-search.workspace = true
+hd-terminal.workspace = true
+hd-git.workspace = true
+gpui-kit.workspace = true
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
