@@ -1,4 +1,4 @@
-use crate::state::{WorkbenchEvent, WorkbenchModel};
+use crate::state::{DraggedTreePath, WorkbenchEvent, WorkbenchModel};
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
@@ -214,11 +214,8 @@ impl TerminalPanel {
             cx.new(|cx| InputState::new(window, cx).placeholder("New tab name..."));
 
         let mut subs = Vec::new();
-        subs.push(cx.subscribe(&workbench, |this, _, ev, cx| match ev {
-            WorkbenchEvent::SendPathToTerminal(path) => {
-                this.insert_dropped_paths(&[path.as_path()], cx);
-            }
-            WorkbenchEvent::RunCommandInTerminal { command, new_tab } => {
+        subs.push(cx.subscribe(&workbench, |this, _, ev, cx| {
+            if let WorkbenchEvent::RunCommandInTerminal { command, new_tab } = ev {
                 if *new_tab || this.tabs.is_empty() {
                     this.spawn_new_tab(None, cx);
                 }
@@ -231,7 +228,6 @@ impl TerminalPanel {
                 }
                 cx.notify();
             }
-            _ => {}
         }));
 
         subs.push(cx.subscribe_in(&search_input, window, |this, input, ev, _, cx| {
@@ -696,6 +692,12 @@ impl TerminalPanel {
                 }
                 let refs: Vec<&Path> = paths.paths().iter().map(|p| p.as_path()).collect();
                 this.insert_dropped_paths(&refs, cx);
+            }))
+            .on_drop(cx.listener(move |this, dragged: &DraggedTreePath, _, cx| {
+                if let Some(tab) = this.tabs.get_mut(this.active_tab) {
+                    tab.active_pane = pane_ix;
+                }
+                this.insert_dropped_paths(&[dragged.0.as_path()], cx);
             }))
             .on_mouse_down(
                 MouseButton::Left,

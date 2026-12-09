@@ -13,12 +13,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
+pub struct DraggedTreePath(pub PathBuf);
+
+#[derive(Debug, Clone)]
 pub enum WorkbenchEvent {
     OpenFile {
         path: PathBuf,
         line: Option<usize>,
     },
-    SendPathToTerminal(PathBuf),
     RunCommandInTerminal {
         command: String,
         new_tab: bool,
@@ -321,6 +323,7 @@ impl WorkbenchModel {
         }
         let mut added = 0usize;
         if let Some(ws) = self.registry.active_mut() {
+            let was_empty = ws.roots.is_empty();
             for p in paths {
                 let raw = p.to_string_lossy().to_string();
                 let target = if let WorkspaceEnv::Wsl { ref distro, .. } = ws.env {
@@ -338,6 +341,15 @@ impl WorkbenchModel {
                 };
                 if ws.add_root(target) {
                     added += 1;
+                }
+            }
+            if added > 0 && (was_empty || hd_core::is_generic_workspace_name(&ws.name)) {
+                if let Some(folder_name) = ws
+                    .primary_root()
+                    .and_then(|r| r.file_name())
+                    .and_then(|n| n.to_str())
+                {
+                    ws.name = folder_name.to_string();
                 }
             }
         }

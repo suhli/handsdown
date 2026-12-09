@@ -1,4 +1,4 @@
-use crate::state::{WorkbenchEvent, WorkbenchModel};
+use crate::state::{DraggedTreePath, WorkbenchEvent, WorkbenchModel};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -8,6 +8,23 @@ use gpui_kit::*;
 use hd_core::{DirEntryInfo, WorkspaceEnv, WorkspaceState};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+
+struct DragLabelView(String);
+
+impl Render for DragLabelView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_xs()
+            .text_color(cx.theme().foreground)
+            .child(self.0.clone())
+    }
+}
 
 pub struct ExplorerPanel {
     workbench: Entity<WorkbenchModel>,
@@ -447,7 +464,8 @@ impl Render for ExplorerPanel {
                                     "  "
                                 };
                                 let path_for_click = entry.path.clone();
-                                let path_for_term = entry.path.clone();
+                                let path_for_drag = entry.path.clone();
+                                let drag_label = entry.name.clone();
                                 let is_dir = entry.is_dir;
                                 let bg = if is_selected {
                                     theme.list_active
@@ -459,14 +477,18 @@ impl Render for ExplorerPanel {
                                     .id(("tree-row", ri * 100_000 + ix))
                                     .w_full()
                                     .pl(px((depth * 14 + 6) as f32))
-                                    .pr_1()
-                                    .py(px(2.0))
+                                    .pr_2()
+                                    .py(px(3.0))
+                                    .gap_1()
                                     .rounded_sm()
                                     .bg(bg)
                                     .hover(|s| s.bg(theme.list_active.opacity(0.6)))
                                     .items_center()
-                                    .justify_between()
                                     .cursor_pointer()
+                                    .on_drag(DraggedTreePath(path_for_drag), move |_, _, _, cx| {
+                                        let label = drag_label.clone();
+                                        cx.new(|_| DragLabelView(label))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.selected_path = Some(path_for_click.clone());
                                         if is_dir {
@@ -478,40 +500,22 @@ impl Render for ExplorerPanel {
                                         }
                                     }))
                                     .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(icon),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .truncate()
-                                                    .font_weight(if is_dir {
-                                                        FontWeight::MEDIUM
-                                                    } else {
-                                                        FontWeight::NORMAL
-                                                    })
-                                                    .child(entry.name),
-                                            ),
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(icon),
                                     )
                                     .child(
-                                        Button::new(("send-term", ri * 100_000 + ix))
-                                            .xsmall()
-                                            .ghost()
-                                            .label(">_")
-                                            .tooltip("Insert converted path into active Terminal")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.workbench.update(cx, |_, cx| {
-                                                    cx.emit(WorkbenchEvent::SendPathToTerminal(
-                                                        path_for_term.clone(),
-                                                    ));
-                                                });
-                                            })),
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .truncate()
+                                            .font_weight(if is_dir {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .child(entry.name),
                                     )
                             }))
                     })),

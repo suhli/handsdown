@@ -1045,7 +1045,15 @@ impl Render for WorkbenchView {
                                         Button::new("act-theme")
                                             .xsmall()
                                             .ghost()
-                                            .label("☀/☾")
+                                            .label(
+                                                if self.workbench.read(cx).config.appearance.theme
+                                                    == ThemePreference::Dark
+                                                {
+                                                    "☀"
+                                                } else {
+                                                    "☾"
+                                                },
+                                            )
                                             .tooltip("Switch Light / Dark Theme")
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.toggle_theme(w, cx);

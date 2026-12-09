@@ -197,7 +197,24 @@ impl WorkspaceRegistry {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        let mut reg: Self = serde_json::from_str(&raw)?;
+        // Migrate any legacy "Terminal Workspace" / "Terminal Only" names from earlier builds
+        let mut migrated = false;
+        for ws in &mut reg.workspaces {
+            if is_legacy_terminal_name(&ws.name) {
+                ws.name = ws
+                    .primary_root()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "Workspace".to_string());
+                migrated = true;
+            }
+        }
+        if migrated {
+            let _ = reg.save_to(path);
+        }
+        Ok(reg)
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
@@ -244,6 +261,19 @@ impl WorkspaceRegistry {
     pub fn toggle_favorite(&mut self, id: Uuid) {
         if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == id) {
             ws.favorite = !ws.favorite;
+        }
+    }
+
+    pub fn rename_workspace(&mut self, id: Uuid, new_name: impl Into<String>) -> bool {
+        let name = new_name.into().trim().to_string();
+        if name.is_empty() {
+            return false;
+        }
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == id) {
+            ws.name = name;
+            true
+        } else {
+            false
         }
     }
 
@@ -475,6 +505,21 @@ impl WorkspaceRegistry {
                 .iter()
                 .any(|r| r.to_string_lossy().to_lowercase().contains(query))
     }
+}
+
+pub fn is_legacy_terminal_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("Terminal Workspace")
+        || trimmed.eq_ignore_ascii_case("Terminal Only")
+}
+
+pub fn is_generic_workspace_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    is_legacy_terminal_name(trimmed)
+        || trimmed.eq_ignore_ascii_case("Workspace")
+        || trimmed
+            .strip_prefix("Workspace ")
+            .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
 }
 
 #[cfg(test)]
