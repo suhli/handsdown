@@ -1,15 +1,18 @@
 use crate::state::{WorkbenchEvent, WorkbenchModel};
+use alacritty_terminal::vte::ansi::CursorShape;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hd_core::{ShellKind, TerminalProfile, WslBackend, convert_dropped_path_with};
+use hd_core::{ShellKind, TerminalProfile, WslBackend, format_dropped_paths};
 use hd_terminal::{
     TermColor, TerminalFrame, TerminalSearchHit, TerminalSession, load_snapshot, save_snapshot,
     snapshot_dir,
 };
+use parking_lot::Mutex;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,11 +23,21 @@ pub enum SplitLayout {
     Vertical,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PaneGeometry {
+    bounds: Bounds<Pixels>,
+    cell_w: f32,
+    cell_h: f32,
+    cursor_row: usize,
+    cursor_col: usize,
+}
+
 pub struct TerminalPane {
     pub session: Arc<TerminalSession>,
     pub custom_title: Option<String>,
     pub last_rendered_gen: u64,
     pub dragging_selection: bool,
+    geometry: Arc<Mutex<Option<PaneGeometry>>>,
 }
 
 pub struct TerminalTab {
@@ -41,6 +54,9 @@ pub struct TerminalPanel {
     search_input: Entity<InputState>,
     show_search: bool,
     search_hits: Vec<TerminalSearchHit>,
+    rename_input: Entity<InputState>,
+    renaming_tab: Option<usize>,
+    ime_preedit: Option<String>,
     notice: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -69,6 +85,122 @@ impl Panel for TerminalPanel {
     }
 }
 
+/// Native GPUI IME handler so Chinese/Japanese/Korean input methods compose smoothly
+/// right at the terminal cursor and commit UTF-8 straight to the PTY.
+impl EntityInputHandler for TerminalPanel {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let preedit = self.ime_preedit.as_deref().unwrap_or("");
+        let utf16: Vec<u16> = preedit.encode_utf16().collect();
+        let start = range.start.min(utf16.len());
+        let end = range.end.min(utf16.len());
+        *adjusted_range = Some(start..end);
+        Some(String::from_utf16_lossy(&utf16[start..end]))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self
+            .ime_preedit
+            .as_deref()
+            .map(|s| s.encode_utf16().count())
+            .unwrap_or(0);
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let preedit = self.ime_preedit.as_deref()?;
+        if preedit.is_empty() {
+            None
+        } else {
+            Some(0..preedit.encode_utf16().count())
+        }
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.ime_preedit = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_preedit = None;
+        if !text.is_empty() {
+            if let Some(session) = self.active_session() {
+                session.scroll_to_bottom();
+                let _ = session.write_input(text.as_bytes());
+            }
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_preedit = if new_text.is_empty() {
+            None
+        } else {
+            Some(new_text.to_string())
+        };
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let geo = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.panes.get(t.active_pane))
+            .and_then(|p| *p.geometry.lock());
+        if let Some(g) = geo {
+            let x = g.bounds.origin.x + px(g.cursor_col as f32 * g.cell_w);
+            let y = g.bounds.origin.y + px(g.cursor_row as f32 * g.cell_h);
+            Some(Bounds::new(point(x, y), size(px(g.cell_w), px(g.cell_h))))
+        } else {
+            Some(Bounds::new(
+                element_bounds.origin,
+                size(px(8.0), px(18.0)),
+            ))
+        }
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(0)
+    }
+}
+
 impl TerminalPanel {
     pub fn new(
         workbench: Entity<WorkbenchModel>,
@@ -78,11 +210,13 @@ impl TerminalPanel {
         let focus_handle = cx.focus_handle();
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search terminal scrollback..."));
+        let rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New tab name..."));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&workbench, |this, _, ev, cx| match ev {
             WorkbenchEvent::SendPathToTerminal(path) => {
-                this.insert_dropped_path(path, cx);
+                this.insert_dropped_paths(&[path.as_path()], cx);
             }
             WorkbenchEvent::RunCommandInTerminal { command, new_tab } => {
                 if *new_tab || this.tabs.is_empty() {
@@ -107,7 +241,23 @@ impl TerminalPanel {
             }
         }));
 
-        let mut panel = Self {
+        subs.push(cx.subscribe_in(&rename_input, window, |this, input, ev, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                let title = input.read(cx).value().trim().to_string();
+                if let Some(tab_ix) = this.renaming_tab.take() {
+                    if !title.is_empty() {
+                        if let Some(tab) = this.tabs.get_mut(tab_ix) {
+                            if let Some(pane) = tab.panes.get_mut(tab.active_pane) {
+                                pane.custom_title = Some(title);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            }
+        }));
+
+        Self {
             workbench,
             focus_handle,
             tabs: Vec::new(),
@@ -115,13 +265,19 @@ impl TerminalPanel {
             search_input,
             show_search: false,
             search_hits: Vec::new(),
+            rename_input,
+            renaming_tab: None,
+            ime_preedit: None,
             notice: None,
             _subscriptions: subs,
-        };
+        }
+    }
 
-        // Start one terminal tab lazily using saved snapshot if available
-        panel.spawn_initial_tab(cx);
-        panel
+    pub fn ensure_initial_tab(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            self.spawn_initial_tab(cx);
+            cx.notify();
+        }
     }
 
     fn spawn_initial_tab(&mut self, cx: &mut Context<Self>) {
@@ -152,15 +308,16 @@ impl TerminalPanel {
             .map(|p| p.to_string_lossy().to_string());
         let scrollback = self.workbench.read(cx).config.terminal.scrollback_lines;
 
-        match TerminalSession::spawn(profile, cwd.as_deref(), 100, 26, scrollback, restored.as_ref())
+        match TerminalSession::spawn(profile, cwd.as_deref(), 100, 24, scrollback, restored.as_ref())
         {
             Ok(session) => {
                 self.tabs.push(TerminalTab {
                     panes: vec![TerminalPane {
                         session: Arc::new(session),
-                        custom_title: None,
+                        custom_title: restored.as_ref().map(|s| s.tab_title.clone()),
                         last_rendered_gen: 0,
                         dragging_selection: false,
+                        geometry: Arc::new(Mutex::new(None)),
                     }],
                     active_pane: 0,
                     split: SplitLayout::Single,
@@ -181,7 +338,6 @@ impl TerminalPanel {
                 return p.clone();
             }
         }
-        // Match WSL workspace automatically when workspace env is WSL
         if let Some(hd_core::WorkspaceEnv::Wsl { distro, .. }) =
             wb.active_workspace().map(|w| &w.env)
         {
@@ -214,7 +370,7 @@ impl TerminalPanel {
             .primary_root()
             .map(|p| p.to_string_lossy().to_string());
         let scrollback = self.workbench.read(cx).config.terminal.scrollback_lines;
-        match TerminalSession::spawn(profile, cwd.as_deref(), 100, 26, scrollback, None) {
+        match TerminalSession::spawn(profile, cwd.as_deref(), 100, 24, scrollback, None) {
             Ok(session) => {
                 self.tabs.push(TerminalTab {
                     panes: vec![TerminalPane {
@@ -222,6 +378,7 @@ impl TerminalPanel {
                         custom_title: None,
                         last_rendered_gen: 0,
                         dragging_selection: false,
+                        geometry: Arc::new(Mutex::new(None)),
                     }],
                     active_pane: 0,
                     split: SplitLayout::Single,
@@ -260,6 +417,7 @@ impl TerminalPanel {
                     custom_title: None,
                     last_rendered_gen: 0,
                     dragging_selection: false,
+                    geometry: Arc::new(Mutex::new(None)),
                 });
                 tab.split = layout;
                 tab.active_pane = tab.panes.len() - 1;
@@ -277,8 +435,7 @@ impl TerminalPanel {
         tab.panes.get(tab.active_pane).map(|p| Arc::clone(&p.session))
     }
 
-    /// Polled on lightweight timer tick (coalesced via atomic generation counter — zero work when idle!).
-    pub fn poll_dirty(&mut self, cx: &mut Context<Self>) {
+    pub fn poll_dirty(&mut self, cx: &mut Context<Self>) -> bool {
         let mut any_dirty = false;
         for tab in &mut self.tabs {
             for pane in &mut tab.panes {
@@ -292,6 +449,7 @@ impl TerminalPanel {
         if any_dirty {
             cx.notify();
         }
+        any_dirty
     }
 
     pub fn clear_active_buffer(&mut self, cx: &mut Context<Self>) {
@@ -316,28 +474,35 @@ impl TerminalPanel {
         }
     }
 
-    pub fn insert_dropped_path(&mut self, host_path: &Path, cx: &mut Context<Self>) {
+    /// Converts one or more dropped host paths (from Windows Explorer or HandsDown File Tree)
+    /// into target-shell paths with `wslpath` + quoting and inserts them without auto-executing.
+    pub fn insert_dropped_paths(&mut self, host_paths: &[&Path], cx: &mut Context<Self>) {
+        if host_paths.is_empty() {
+            return;
+        }
         let Some(session) = self.active_session() else {
             return;
         };
-        let raw = host_path.to_string_lossy();
         let target_shell = session.profile.kind.clone();
-        let converted = convert_dropped_path_with(
-            &raw,
+        let automount = match self.workbench.read(cx).active_workspace().map(|w| &w.env) {
+            Some(hd_core::WorkspaceEnv::Wsl { automount_root, .. }) => automount_root.clone(),
+            _ => "/mnt".to_string(),
+        };
+
+        let converted = format_dropped_paths(
+            host_paths,
             &target_shell,
-            "/mnt",
-            Some(|distro: &str, p: &str| {
-                WslBackend::new(distro, "/mnt").wslpath_to_linux(p)
-            }),
+            &automount,
+            |distro: &str, raw: &str| WslBackend::new(distro, &automount).wslpath_to_linux(raw),
         );
         match converted {
             Ok(quoted) => {
-                // Insert path ONLY — never auto-execute!
+                // Insert converted path(s) ONLY — never send '\r' or auto-execute!
                 let _ = session.write_input(format!("{quoted} ").as_bytes());
                 self.notice = Some(format!("Inserted path: {quoted}"));
             }
             Err(err) => {
-                self.notice = Some(format!("Path conversion error: {err}"));
+                self.notice = Some(format!("Drop path error: {err}"));
             }
         }
         cx.notify();
@@ -373,6 +538,10 @@ impl TerminalPanel {
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        // When an IME composition is active, let the OS IME handle key events via EntityInputHandler
+        if self.ime_preedit.is_some() {
+            return;
+        }
         let Some(session) = self.active_session() else {
             return;
         };
@@ -412,7 +581,6 @@ impl TerminalPanel {
             return;
         }
 
-        // Standard VT/xterm key encoding
         let seq: Option<Vec<u8>> = match ks.key.as_str() {
             "enter" => Some(b"\r".to_vec()),
             "backspace" => Some(vec![0x7f]),
@@ -428,6 +596,10 @@ impl TerminalPanel {
             "pagedown" => Some(b"\x1b[6~".to_vec()),
             "delete" => Some(b"\x1b[3~".to_vec()),
             "insert" => Some(b"\x1b[2~".to_vec()),
+            "f1" => Some(b"\x1bOP".to_vec()),
+            "f2" => Some(b"\x1bOQ".to_vec()),
+            "f3" => Some(b"\x1bOR".to_vec()),
+            "f4" => Some(b"\x1bOS".to_vec()),
             key if ctrl && key.len() == 1 => {
                 let b = key.as_bytes()[0].to_ascii_lowercase();
                 if b.is_ascii_lowercase() {
@@ -436,15 +608,13 @@ impl TerminalPanel {
                     None
                 }
             }
-            _ => ks.key_char.as_ref().map(|s| {
-                if alt {
-                    let mut v = vec![0x1b];
-                    v.extend_from_slice(s.as_bytes());
-                    v
-                } else {
-                    s.as_bytes().to_vec()
-                }
+            // Note: Printable text with alt is handled here; plain printable text also works via EntityInputHandler
+            _ if alt => ks.key_char.as_ref().map(|s| {
+                let mut v = vec![0x1b];
+                v.extend_from_slice(s.as_bytes());
+                v
             }),
+            _ => None,
         };
 
         if let Some(bytes) = seq {
@@ -466,6 +636,18 @@ impl TerminalPanel {
         cx.notify();
     }
 
+    fn mouse_to_cell(geo: Option<PaneGeometry>, pos: Point<Pixels>, rows: usize, cols: usize) -> (usize, usize) {
+        if let Some(g) = geo {
+            let rel_x = (f32::from(pos.x - g.bounds.origin.x)).max(0.0);
+            let rel_y = (f32::from(pos.y - g.bounds.origin.y)).max(0.0);
+            let col = ((rel_x / g.cell_w).floor() as usize).min(cols.saturating_sub(1));
+            let row = ((rel_y / g.cell_h).floor() as usize).min(rows.saturating_sub(1));
+            (row, col)
+        } else {
+            (0, 0)
+        }
+    }
+
     fn render_pane(
         &self,
         pane_ix: usize,
@@ -475,16 +657,24 @@ impl TerminalPanel {
         font_size: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let frame = pane.session.render_frame();
+        let session_paint = Arc::clone(&pane.session);
         let session_scroll = Arc::clone(&pane.session);
         let session_click = Arc::clone(&pane.session);
         let session_drag = Arc::clone(&pane.session);
-        let cell_h = (font_size * 1.38).round();
-        let cell_w = (font_size * 0.62).max(6.0);
+        let geo_paint = Arc::clone(&pane.geometry);
+        let geo_click = Arc::clone(&pane.geometry);
+        let geo_drag = Arc::clone(&pane.geometry);
+        let focus_handle = self.focus_handle.clone();
+        let entity_handle = cx.entity();
+        let preedit = if is_active {
+            self.ime_preedit.clone()
+        } else {
+            None
+        };
+        let font_family: SharedString = mono_font.to_string().into();
 
-        let bg_default = rgb(0x111318);
-        let fg_default = rgb(0xe4e8f0);
-
+        let bg_default: Hsla = rgb(0x111318).into();
+        let fg_default: Hsla = rgb(0xe4e8f0).into();
         let pane_border = if is_active {
             cx.theme().primary
         } else {
@@ -499,10 +689,14 @@ impl TerminalPanel {
             .bg(bg_default)
             .border_1()
             .border_color(pane_border)
-            .p_1()
-            .font_family(mono_font.to_string())
-            .text_size(px(font_size))
-            .line_height(px(cell_h))
+            .p(px(4.0))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                if let Some(tab) = this.tabs.get_mut(this.active_tab) {
+                    tab.active_pane = pane_ix;
+                }
+                let refs: Vec<&Path> = paths.paths().iter().map(|p| p.as_path()).collect();
+                this.insert_dropped_paths(&refs, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -513,9 +707,10 @@ impl TerminalPanel {
                             p.dragging_selection = true;
                         }
                     }
-                    let row = (f32::from(ev.position.y) / cell_h).max(0.0) as usize;
-                    let col = (f32::from(ev.position.x) / cell_w).max(0.0) as usize;
-                    session_click.start_selection(row.min(frame.rows.saturating_sub(1)), col.min(frame.cols.saturating_sub(1)));
+                    let frame = session_click.render_frame();
+                    let (row, col) =
+                        Self::mouse_to_cell(*geo_click.lock(), ev.position, frame.rows, frame.cols);
+                    session_click.start_selection(row, col);
                     cx.notify();
                 }),
             )
@@ -527,8 +722,9 @@ impl TerminalPanel {
                     .map(|p| p.dragging_selection)
                     .unwrap_or(false);
                 if dragging && ev.pressed_button == Some(MouseButton::Left) {
-                    let row = (f32::from(ev.position.y) / cell_h).max(0.0) as usize;
-                    let col = (f32::from(ev.position.x) / cell_w).max(0.0) as usize;
+                    let frame = session_drag.render_frame();
+                    let (row, col) =
+                        Self::mouse_to_cell(*geo_drag.lock(), ev.position, frame.rows, frame.cols);
                     session_drag.update_selection(row, col);
                     cx.notify();
                 }
@@ -555,103 +751,283 @@ impl TerminalPanel {
                     cx.notify();
                 }
             }))
-            .child(render_terminal_grid(&frame, cell_h, fg_default.into(), bg_default.into()))
+            .child(
+                // Native GPU Canvas renderer: exact monospace cell metrics + dynamic auto-reflow on resize!
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        let base_font = Font {
+                            family: font_family.clone(),
+                            features: FontFeatures::default(),
+                            fallbacks: None,
+                            weight: FontWeight::NORMAL,
+                            style: FontStyle::Normal,
+                        };
+                        let font_px = px(font_size);
+                        let font_id = window.text_system().resolve_font(&base_font);
+                        let measured_w = f32::from(
+                            window.text_system().layout_width(font_id, font_px, 'M'),
+                        );
+                        let cell_w = if measured_w > 2.0 {
+                            measured_w
+                        } else {
+                            font_size * 0.6
+                        };
+                        let cell_h = (font_size * 1.38).round().max(12.0);
+
+                        // Dynamic auto-reflow: resize PTY & alacritty_terminal whenever pane bounds change!
+                        let avail_w = f32::from(bounds.size.width);
+                        let avail_h = f32::from(bounds.size.height);
+                        if avail_w > cell_w * 4.0 && avail_h > cell_h {
+                            let target_cols = ((avail_w / cell_w).floor() as usize).clamp(10, 500);
+                            let target_rows = ((avail_h / cell_h).floor() as usize).clamp(2, 200);
+                            session_paint.resize(target_cols, target_rows);
+                        }
+
+                        // Register native IME input handler for the active terminal pane
+                        if is_active {
+                            window.handle_input(
+                                &focus_handle,
+                                ElementInputHandler::new(bounds, entity_handle.clone()),
+                                cx,
+                            );
+                        }
+
+                        let frame = session_paint.render_frame();
+                        *geo_paint.lock() = Some(PaneGeometry {
+                            bounds,
+                            cell_w,
+                            cell_h,
+                            cursor_row: frame.cursor_row,
+                            cursor_col: frame.cursor_col,
+                        });
+
+                        paint_terminal_canvas(
+                            &frame,
+                            bounds,
+                            &base_font,
+                            font_px,
+                            cell_w,
+                            cell_h,
+                            fg_default,
+                            bg_default,
+                            preedit.as_deref(),
+                            window,
+                            cx,
+                        );
+                    },
+                )
+                .size_full(),
+            )
             .into_any_element()
     }
 }
 
-fn render_terminal_grid(
+#[allow(clippy::too_many_arguments)]
+fn paint_terminal_canvas(
     frame: &TerminalFrame,
-    row_height: f32,
+    bounds: Bounds<Pixels>,
+    base_font: &Font,
+    font_px: Pixels,
+    cell_w: f32,
+    cell_h: f32,
     default_fg: Hsla,
     default_bg: Hsla,
-) -> impl IntoElement {
-    v_flex()
-        .size_full()
-        .children(frame.lines.iter().enumerate().map(|(row_idx, cells)| {
-            // Merge adjacent cells with identical colors/style into styled runs for fast GPUI layout!
-            let mut runs: Vec<(String, Hsla, Option<Hsla>, bool, bool, bool)> = Vec::new();
-            for cell in cells {
-                if cell.wide_spacer {
+    ime_preedit: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let line_height = px(cell_h);
+    let sel_bg = hsla(0.59, 0.65, 0.35, 0.62);
+
+    for (row_idx, cells) in frame.lines.iter().enumerate() {
+        let row_y = bounds.origin.y + px(row_idx as f32 * cell_h);
+
+        // Pass 1: paint non-default cell background quads & selection highlights (run-merged)
+        let mut bg_run_start: Option<(usize, Hsla)> = None;
+        for cell in cells {
+            let mut bg = if cell.bg == TermColor::DefaultBg {
+                None
+            } else {
+                Some(resolve_term_color(cell.bg, default_fg, default_bg))
+            };
+            if cell.inverse {
+                bg = Some(resolve_term_color(cell.fg, default_fg, default_bg));
+            } else if cell.selected {
+                bg = Some(sel_bg);
+            }
+
+            match (bg_run_start, bg) {
+                (Some((start_col, cur_bg)), Some(next_bg)) if cur_bg == next_bg => {
+                    let _ = start_col;
+                }
+                (Some((start_col, cur_bg)), next) => {
+                    let x = bounds.origin.x + px(start_col as f32 * cell_w);
+                    let w = px((cell.col - start_col) as f32 * cell_w);
+                    window.paint_quad(fill(Bounds::new(point(x, row_y), size(w, line_height)), cur_bg));
+                    bg_run_start = next.map(|c| (cell.col, c));
+                }
+                (None, Some(c)) => {
+                    bg_run_start = Some((cell.col, c));
+                }
+                (None, None) => {}
+            }
+        }
+        if let Some((start_col, cur_bg)) = bg_run_start {
+            let x = bounds.origin.x + px(start_col as f32 * cell_w);
+            let w = px((cells.len().saturating_sub(start_col)) as f32 * cell_w);
+            window.paint_quad(fill(Bounds::new(point(x, row_y), size(w, line_height)), cur_bg));
+        }
+
+        // Pass 2: build styled TextRuns for the entire row and shape/paint in ONE call per row!
+        let mut row_text = String::with_capacity(cells.len());
+        let mut runs: Vec<TextRun> = Vec::new();
+        for cell in cells {
+            if cell.wide_spacer {
+                continue;
+            }
+            let mut fg = resolve_term_color(cell.fg, default_fg, default_bg);
+            if cell.inverse {
+                fg = if cell.bg == TermColor::DefaultBg {
+                    default_bg
+                } else {
+                    resolve_term_color(cell.bg, default_fg, default_bg)
+                };
+            }
+            if cell.dim {
+                fg = fg.opacity(0.6);
+            }
+
+            let mut font = base_font.clone();
+            if cell.bold {
+                font.weight = FontWeight::BOLD;
+            }
+            if cell.italic {
+                font.style = FontStyle::Italic;
+            }
+            let underline = if cell.underline || cell.hyperlink_uri.is_some() {
+                Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(fg),
+                    wavy: false,
+                })
+            } else {
+                None
+            };
+            let strikethrough = if cell.strikeout {
+                Some(StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: Some(fg),
+                })
+            } else {
+                None
+            };
+
+            let ch = cell.c;
+            let ch_len = ch.len_utf8();
+            row_text.push(ch);
+
+            if let Some(last) = runs.last_mut() {
+                if last.color == fg
+                    && last.font.weight == font.weight
+                    && last.font.style == font.style
+                    && last.underline == underline
+                    && last.strikethrough == strikethrough
+                {
+                    last.len += ch_len;
                     continue;
                 }
-                let is_cursor =
-                    frame.cursor_visible && row_idx == frame.cursor_row && cell.col == frame.cursor_col;
-                let mut fg = resolve_term_color(cell.fg, default_fg, default_bg);
-                let mut bg = if cell.bg == TermColor::DefaultBg {
-                    None
-                } else {
-                    Some(resolve_term_color(cell.bg, default_fg, default_bg))
+            }
+            runs.push(TextRun {
+                len: ch_len,
+                font,
+                color: fg,
+                background_color: None,
+                underline,
+                strikethrough,
+            });
+        }
+
+        if !row_text.trim_end().is_empty() {
+            let shaped = window
+                .text_system()
+                .shape_line(row_text.into(), font_px, &runs, None);
+            let _ = shaped.paint(
+                point(bounds.origin.x, row_y),
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+
+    // Pass 3: paint cursor (Block / Beam / Underline)
+    if frame.cursor_visible && frame.cursor_row < frame.rows && frame.cursor_col < frame.cols {
+        let cx_x = bounds.origin.x + px(frame.cursor_col as f32 * cell_w);
+        let cy_y = bounds.origin.y + px(frame.cursor_row as f32 * cell_h);
+        let cursor_color = hsla(0.58, 0.85, 0.72, 0.78);
+        let cursor_bounds = match frame.cursor_shape {
+            CursorShape::Beam => Bounds::new(point(cx_x, cy_y), size(px(2.0), line_height)),
+            CursorShape::Underline => Bounds::new(
+                point(cx_x, cy_y + line_height - px(2.0)),
+                size(px(cell_w), px(2.0)),
+            ),
+            _ => Bounds::new(point(cx_x, cy_y), size(px(cell_w), line_height)),
+        };
+        window.paint_quad(fill(cursor_bounds, cursor_color));
+
+        // Pass 4: paint live CJK IME preedit composition overlay right at the cursor!
+        if let Some(preedit) = ime_preedit {
+            if !preedit.is_empty() {
+                let run = TextRun {
+                    len: preedit.len(),
+                    font: base_font.clone(),
+                    color: rgb(0xffffff).into(),
+                    background_color: None,
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.5),
+                        color: Some(rgb(0x61afef).into()),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
                 };
-                if cell.inverse || is_cursor {
-                    let old_fg = fg;
-                    fg = bg.unwrap_or(default_bg);
-                    bg = Some(old_fg);
-                } else if cell.selected {
-                    bg = Some(hsla(0.59, 0.65, 0.35, 0.65));
-                }
-                if cell.dim {
-                    fg = fg.opacity(0.6);
-                }
-
-                if let Some(last) = runs.last_mut() {
-                    if last.1 == fg
-                        && last.2 == bg
-                        && last.3 == cell.bold
-                        && last.4 == cell.italic
-                        && last.5 == cell.underline
-                    {
-                        last.0.push(cell.c);
-                        continue;
-                    }
-                }
-                runs.push((
-                    cell.c.to_string(),
-                    fg,
-                    bg,
-                    cell.bold,
-                    cell.italic,
-                    cell.underline,
+                let shaped = window
+                    .text_system()
+                    .shape_line(preedit.to_string().into(), font_px, &[run], None);
+                window.paint_quad(fill(
+                    Bounds::new(point(cx_x, cy_y), size(shaped.width + px(4.0), line_height)),
+                    rgb(0x28324a),
                 ));
+                let _ = shaped.paint(
+                    point(cx_x + px(2.0), cy_y),
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
-
-            // Trim trailing empty default-background whitespace run for rendering speed
-            while runs
-                .last()
-                .is_some_and(|r| r.2.is_none() && r.0.bytes().all(|b| b == b' '))
-            {
-                runs.pop();
-            }
-
-            h_flex()
-                .h(px(row_height))
-                .w_full()
-                .whitespace_nowrap()
-                .children(runs.into_iter().map(|(text, fg, bg, bold, italic, underline)| {
-                    div()
-                        .text_color(fg)
-                        .when_some(bg, |d, b| d.bg(b))
-                        .when(bold, |d| d.font_weight(FontWeight::BOLD))
-                        .when(italic, |d| d.italic())
-                        .when(underline, |d| d.underline())
-                        .child(text)
-                }))
-        }))
+        }
+    }
 }
 
 fn resolve_term_color(color: TermColor, default_fg: Hsla, default_bg: Hsla) -> Hsla {
     match color {
         TermColor::DefaultFg => default_fg,
         TermColor::DefaultBg => default_bg,
-        TermColor::Rgb(r, g, b) => rgba(((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xff).into(),
+        TermColor::Rgb(r, g, b) => {
+            rgba(((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xff).into()
+        }
         TermColor::Indexed(idx) => indexed_color_to_hsla(idx),
     }
 }
 
 fn indexed_color_to_hsla(idx: u8) -> Hsla {
     const ANSI16: [u32; 16] = [
-        0x1e222a, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xdce0e8,
-        0x5c6370, 0xf28b94, 0xb5e890, 0xf7d794, 0x82c6ff, 0xdda0f0, 0x76d7e3, 0xffffff,
+        0x1e222a, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xdce0e8, 0x5c6370,
+        0xf28b94, 0xb5e890, 0xf7d794, 0x82c6ff, 0xdda0f0, 0x76d7e3, 0xffffff,
     ];
     if idx < 16 {
         return rgb(ANSI16[idx as usize]).into();
@@ -687,7 +1063,6 @@ impl Render for TerminalPanel {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
-                // Terminal tab bar & toolbar
                 h_flex()
                     .w_full()
                     .h(px(30.0))
@@ -729,6 +1104,19 @@ impl Render for TerminalPanel {
                                     }))
                                     .child(div().text_xs().child(title))
                                     .child(
+                                        Button::new(("term-tab-ren", ix))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("✎")
+                                            .tooltip("Rename terminal tab")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.renaming_tab = Some(ix);
+                                                this.rename_input
+                                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
                                         Button::new(("term-tab-x", ix))
                                             .xsmall()
                                             .ghost()
@@ -769,6 +1157,19 @@ impl Render for TerminalPanel {
                                     .label("Split V")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.split_active_tab(SplitLayout::Vertical, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("term-clr-scr")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cls")
+                                    .tooltip("Clear Screen only")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(s) = this.active_session() {
+                                            s.clear_screen();
+                                            cx.notify();
+                                        }
                                     })),
                             )
                             .child(
@@ -829,6 +1230,28 @@ impl Render for TerminalPanel {
                             ),
                     ),
             )
+            .when(self.renaming_tab.is_some(), |this| {
+                this.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .bg(theme.secondary)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(div().w(px(220.0)).child(Input::new(&self.rename_input).small()))
+                        .child(
+                            Button::new("term-ren-cancel")
+                                .xsmall()
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.renaming_tab = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when(self.show_search, |this| {
                 this.child(
                     h_flex()

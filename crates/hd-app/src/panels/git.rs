@@ -7,10 +7,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hd_core::DiffViewMode;
 use hd_git::{
-    AlignedRowKind, BranchInfo, CommitDetails, DiffLineKind, FileDiff, GitRepo, GraphLayoutState,
-    GraphRow, LogFilter, RepoStatus, ReviewFileSummary, ReviewSession, ShelfEntry, StashEntry,
-    align_hunk_side_by_side, collapse_unchanged_rows, list_shelves, save_shelf,
+    AlignedRowKind, BlameLine, BranchInfo, Changelist, CommitDetails, ConflictBlock,
+    ConflictChoice, DiffLineKind, FileDiff, GitRepo, GraphLayoutState, GraphRow, LogFilter,
+    RebasePlanItem, ReflogEntry, RepoStatus, ResetMode, ReviewFileSummary, ReviewSession,
+    ShelfEntry, StashEntry, SubmoduleInfo, WorktreeInfo, align_hunk_side_by_side,
+    build_rebase_todo, collapse_unchanged_rows, list_shelves, parse_conflict_blocks,
+    resolve_conflict_content, save_shelf,
 };
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -19,7 +23,16 @@ pub enum GitSubTab {
     Changes,
     LogGraph,
     Review,
-    StashesAndShelves,
+    Conflicts,
+    InteractiveRebase,
+    Tools,
+}
+
+#[derive(Debug, Clone)]
+enum PendingDestructive {
+    RevertFile(String),
+    ResetHard(String),
+    ForceDeleteBranch(String),
 }
 
 pub struct GitPanel {
@@ -30,6 +43,15 @@ pub struct GitPanel {
     status: RepoStatus,
     selected_file: Option<(String, bool)>, // (path, staged)
     active_diff: Option<FileDiff>,
+    /// Selected line indices per hunk for line-level Stage / Unstage in Unified mode.
+    selected_hunk_lines: HashMap<usize, HashSet<usize>>,
+    /// Single-file history & blame overlay for the currently inspected file.
+    file_blame: Option<(String, Vec<BlameLine>)>,
+    file_history: Option<(String, Vec<GraphRow>)>,
+    /// Changelists (IntelliJ IDEA style logical grouping of working changes).
+    changelists: Vec<Changelist>,
+    active_changelist: usize,
+    new_cl_input: Entity<InputState>,
     commit_msg_input: Entity<InputState>,
     amend: bool,
     log_filter_input: Entity<InputState>,
@@ -43,6 +65,17 @@ pub struct GitPanel {
     review_files: Vec<ReviewFileSummary>,
     stashes: Vec<StashEntry>,
     shelves: Vec<ShelfEntry>,
+    worktrees: Vec<WorktreeInfo>,
+    submodules: Vec<SubmoduleInfo>,
+    reflog_entries: Vec<ReflogEntry>,
+    /// Interactive Rebase planner state
+    rebase_plan: Vec<RebasePlanItem>,
+    /// 3-pane Merge Conflict Resolver state
+    conflict_file: Option<String>,
+    conflict_raw: String,
+    conflict_blocks: Vec<ConflictBlock>,
+    conflict_choices: Vec<Option<ConflictChoice>>,
+    pending_confirm: Option<PendingDestructive>,
     banner: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -85,6 +118,8 @@ impl GitPanel {
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter commits by message..."));
         let new_branch_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("New branch name..."));
+        let new_cl_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New changelist name..."));
         let review_comment_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Review feedback for external Agent (on selected file)...")
@@ -117,6 +152,17 @@ impl GitPanel {
             status: RepoStatus::default(),
             selected_file: None,
             active_diff: None,
+            selected_hunk_lines: HashMap::new(),
+            file_blame: None,
+            file_history: None,
+            changelists: vec![Changelist {
+                id: Uuid::new_v4(),
+                name: "Default".into(),
+                is_default: true,
+                paths: Vec::new(),
+            }],
+            active_changelist: 0,
+            new_cl_input,
             commit_msg_input,
             amend: false,
             log_filter_input,
@@ -130,17 +176,28 @@ impl GitPanel {
             review_files: Vec::new(),
             stashes: Vec::new(),
             shelves: Vec::new(),
+            worktrees: Vec::new(),
+            submodules: Vec::new(),
+            reflog_entries: Vec::new(),
+            rebase_plan: Vec::new(),
+            conflict_file: None,
+            conflict_raw: String::new(),
+            conflict_blocks: Vec::new(),
+            conflict_choices: Vec::new(),
+            pending_confirm: None,
             banner: None,
             _subscriptions: subs,
         }
     }
 
     pub fn branch_badge(&self) -> String {
-        let mut s = self
-            .status
-            .branch
-            .clone()
-            .unwrap_or_else(|| if self.status.detached { "HEAD (detached)".into() } else { "No Git".into() });
+        let mut s = self.status.branch.clone().unwrap_or_else(|| {
+            if self.status.detached {
+                "HEAD (detached)".into()
+            } else {
+                "No Git".into()
+            }
+        });
         if self.status.ahead > 0 || self.status.behind > 0 {
             s.push_str(&format!(" ↑{} ↓{}", self.status.ahead, self.status.behind));
         }
@@ -159,7 +216,7 @@ impl GitPanel {
         self.refresh_status_only(cx);
         self.reload_log_from_start(cx);
         self.refresh_review(cx);
-        self.refresh_stashes_and_shelves(cx);
+        self.refresh_tools(cx);
     }
 
     pub fn refresh_status_only(&mut self, cx: &mut Context<Self>) {
@@ -193,6 +250,7 @@ impl GitPanel {
                     Ok((st, diff, branches, tags)) => {
                         this.status = st;
                         this.active_diff = diff;
+                        this.selected_hunk_lines.clear();
                         this.branches = branches;
                         this.tags = tags;
                     }
@@ -249,13 +307,15 @@ impl GitPanel {
 
     fn select_file_diff(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
         self.selected_file = Some((path.clone(), staged));
+        self.selected_hunk_lines.clear();
+        self.file_blame = None;
+        self.file_history = None;
         let Some(repo) = self.repo(cx) else { return };
         match repo.diff_working_tree(Some(&path), staged) {
             Ok(mut diffs) => {
                 if let Some(d) = diffs.pop() {
                     self.active_diff = Some(d);
                 } else {
-                    // Untracked file preview as new-file diff
                     let full = repo.root().join(&path);
                     let text = repo
                         .backend()
@@ -268,6 +328,45 @@ impl GitPanel {
             }
             Err(err) => {
                 self.banner = Some(format!("Diff error: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn load_blame_for_selected(&mut self, cx: &mut Context<Self>) {
+        let Some((path, _)) = self.selected_file.clone() else {
+            return;
+        };
+        let Some(repo) = self.repo(cx) else { return };
+        match repo.blame_file(&path) {
+            Ok(lines) => {
+                self.file_blame = Some((path, lines));
+                self.file_history = None;
+            }
+            Err(err) => {
+                self.banner = Some(format!("Blame failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn load_history_for_selected(&mut self, cx: &mut Context<Self>) {
+        let Some((path, _)) = self.selected_file.clone() else {
+            return;
+        };
+        let Some(repo) = self.repo(cx) else { return };
+        let filter = LogFilter {
+            path: Some(path.clone()),
+            ..Default::default()
+        };
+        let mut gs = GraphLayoutState::new();
+        match repo.fetch_log_page(&filter, 0, 50, &mut gs) {
+            Ok(rows) => {
+                self.file_history = Some((path, rows));
+                self.file_blame = None;
+            }
+            Err(err) => {
+                self.banner = Some(format!("File history failed: {err}"));
             }
         }
         cx.notify();
@@ -287,6 +386,34 @@ impl GitPanel {
                     inp.set_value("", window, cx);
                 });
                 self.amend = false;
+                self.refresh_all(cx);
+            }
+            Err(err) => {
+                self.banner = Some(format!("{err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn execute_confirmed_destructive(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_confirm.take() else {
+            return;
+        };
+        let Some(repo) = self.repo(cx) else { return };
+        let res = match pending {
+            PendingDestructive::RevertFile(p) => repo
+                .revert_worktree_files(&[p.as_str()])
+                .map(|_| format!("Reverted {p}")),
+            PendingDestructive::ResetHard(oid) => repo
+                .reset(&oid, ResetMode::Hard)
+                .map(|_| format!("Reset --hard to {oid}")),
+            PendingDestructive::ForceDeleteBranch(br) => repo
+                .delete_branch(&br, true)
+                .map(|_| format!("Force-deleted branch {br}")),
+        };
+        match res {
+            Ok(msg) => {
+                self.banner = Some(msg);
                 self.refresh_all(cx);
             }
             Err(err) => {
@@ -327,12 +454,74 @@ impl GitPanel {
         cx.notify();
     }
 
-    fn refresh_stashes_and_shelves(&mut self, cx: &mut Context<Self>) {
+    fn refresh_tools(&mut self, cx: &mut Context<Self>) {
         if let Some(repo) = self.repo(cx) {
             self.stashes = repo.list_stashes().unwrap_or_default();
+            self.worktrees = repo.list_worktrees().unwrap_or_default();
+            self.submodules = repo.list_submodules().unwrap_or_default();
+            self.reflog_entries = repo.reflog(30).unwrap_or_default();
         }
         self.shelves = list_shelves(&Self::shelves_dir()).unwrap_or_default();
         cx.notify();
+    }
+
+    fn load_rebase_plan(&mut self, count: usize, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo(cx) else { return };
+        match repo.load_rebase_candidates(count) {
+            Ok(items) => {
+                self.rebase_plan = items;
+                self.banner = Some(format!(
+                    "Loaded {} commits for Interactive Rebase planning",
+                    self.rebase_plan.len()
+                ));
+            }
+            Err(err) => {
+                self.banner = Some(format!("Load rebase commits failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_conflict_file(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo(cx) else { return };
+        let full = repo.root().join(&rel_path);
+        match repo.backend().read_file(&full) {
+            Ok(bytes) => {
+                let raw = String::from_utf8_lossy(&bytes).into_owned();
+                let blocks = parse_conflict_blocks(&raw);
+                self.conflict_choices = vec![None; blocks.len()];
+                self.conflict_blocks = blocks;
+                self.conflict_raw = raw;
+                self.conflict_file = Some(rel_path);
+            }
+            Err(err) => {
+                self.banner = Some(format!("Failed to read conflicted file: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_resolved_conflict(&mut self, stage_after: bool, cx: &mut Context<Self>) {
+        let Some(rel_path) = self.conflict_file.clone() else {
+            return;
+        };
+        let Some(repo) = self.repo(cx) else { return };
+        let resolved = resolve_conflict_content(&self.conflict_raw, &self.conflict_choices);
+        let full = repo.root().join(&rel_path);
+        if let Err(err) = repo.backend().write_file(&full, resolved.as_bytes()) {
+            self.banner = Some(format!("Failed to save resolved file: {err}"));
+            cx.notify();
+            return;
+        }
+        if stage_after {
+            let _ = repo.stage_files(&[rel_path.as_str()]);
+        }
+        self.banner = Some(format!(
+            "Saved resolved conflict for {rel_path}{}",
+            if stage_after { " & staged" } else { "" }
+        ));
+        self.open_conflict_file(rel_path, cx);
+        self.refresh_status_only(cx);
     }
 
     fn shelve_current_changes(&mut self, cx: &mut Context<Self>) {
@@ -359,20 +548,152 @@ impl GitPanel {
         if let Err(err) = save_shelf(&Self::shelves_dir(), &entry) {
             self.banner = Some(format!("Shelf save failed: {err}"));
         } else {
-            self.banner = Some(format!("Saved shelf '{}' (separate from Git Stash)", entry.name));
-            self.refresh_stashes_and_shelves(cx);
+            self.banner = Some(format!(
+                "Saved shelf '{}' (separate from Git Stash)",
+                entry.name
+            ));
+            self.refresh_tools(cx);
         }
     }
 
     fn render_diff_viewer(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let mono_font = self
+            .workbench
+            .read(cx)
+            .config
+            .appearance
+            .mono_font_family
+            .clone();
+
+        // If Blame or File History is open for the selected file, render it cleanly right here
+        if let Some((ref path, ref blame_lines)) = self.file_blame {
+            return v_flex()
+                .flex_1()
+                .size_full()
+                .child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .justify_between()
+                        .bg(theme.secondary)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Git Blame: {path} ({} lines)", blame_lines.len())),
+                        )
+                        .child(
+                            Button::new("blame-close")
+                                .xsmall()
+                                .ghost()
+                                .label("Back to Diff")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.file_blame = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("git-blame-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .p_2()
+                        .font_family(mono_font)
+                        .text_xs()
+                        .children(blame_lines.iter().take(400).map(|bl| {
+                            h_flex()
+                                .gap_2()
+                                .py(px(1.0))
+                                .child(
+                                    div()
+                                        .w(px(38.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("{:>4}", bl.line_number)),
+                                )
+                                .child(div().w(px(64.0)).text_color(theme.info).child(bl.oid.clone()))
+                                .child(
+                                    div()
+                                        .w(px(120.0))
+                                        .truncate()
+                                        .text_color(theme.muted_foreground)
+                                        .child(bl.author.clone()),
+                                )
+                                .child(div().flex_1().truncate().child(bl.summary.clone()))
+                        })),
+                )
+                .into_any_element();
+        }
+
+        if let Some((ref path, ref hist_rows)) = self.file_history {
+            return v_flex()
+                .flex_1()
+                .size_full()
+                .child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .justify_between()
+                        .bg(theme.secondary)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("File History: {path} ({} commits)", hist_rows.len())),
+                        )
+                        .child(
+                            Button::new("fhist-close")
+                                .xsmall()
+                                .ghost()
+                                .label("Back to Diff")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.file_history = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("git-fhist-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .p_2()
+                        .text_xs()
+                        .children(hist_rows.iter().map(|r| {
+                            h_flex()
+                                .gap_2()
+                                .py(px(3.0))
+                                .border_b_1()
+                                .border_color(theme.border.opacity(0.4))
+                                .child(
+                                    div()
+                                        .w(px(64.0))
+                                        .text_color(theme.info)
+                                        .child(r.commit.short_oid.clone()),
+                                )
+                                .child(div().flex_1().truncate().child(r.commit.subject.clone()))
+                                .child(
+                                    div()
+                                        .text_color(theme.muted_foreground)
+                                        .child(r.commit.author_name.clone()),
+                                )
+                        })),
+                )
+                .into_any_element();
+        }
+
         let Some(diff) = self.active_diff.as_ref() else {
             return div()
                 .flex_1()
                 .p_4()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("Select a changed file to inspect its Diff (Side-by-Side or Unified).")
+                .child("Select a changed file to inspect Diff (Side-by-Side / Unified with line-level staging), Blame, or File History.")
                 .into_any_element();
         };
 
@@ -389,13 +710,6 @@ impl GitPanel {
         let staged = self.selected_file.as_ref().map(|(_, s)| *s).unwrap_or(false);
         let old_path = diff.old_path.clone();
         let new_path = diff.new_path.clone();
-        let mono_font = self
-            .workbench
-            .read(cx)
-            .config
-            .appearance
-            .mono_font_family
-            .clone();
 
         v_flex()
             .flex_1()
@@ -423,6 +737,24 @@ impl GitPanel {
                         h_flex()
                             .gap_1()
                             .child(
+                                Button::new("diff-blame")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Blame")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_blame_for_selected(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("diff-fhist")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("History")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_history_for_selected(cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("diff-mode-sbs")
                                     .xsmall()
                                     .label(if self.diff_mode == DiffViewMode::SideBySide {
@@ -439,9 +771,9 @@ impl GitPanel {
                                 Button::new("diff-mode-uni")
                                     .xsmall()
                                     .label(if self.diff_mode == DiffViewMode::Unified {
-                                        "[Unified]"
+                                        "[Unified / Lines]"
                                     } else {
-                                        "Unified"
+                                        "Unified / Lines"
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.diff_mode = DiffViewMode::Unified;
@@ -460,6 +792,20 @@ impl GitPanel {
                     .children(diff.hunks.iter().enumerate().map(|(hi, hunk)| {
                         let patch_for_action = hunk.to_patch(&old_path, &new_path, None, staged);
                         let patch_for_revert = hunk.to_patch(&old_path, &new_path, None, false);
+                        let sel_set = self.selected_hunk_lines.get(&hi);
+                        let sel_count = sel_set.map(|s| s.len()).unwrap_or(0);
+                        let selected_vec: Vec<usize> = sel_set
+                            .map(|s| {
+                                let mut v: Vec<_> = s.iter().copied().collect();
+                                v.sort_unstable();
+                                v
+                            })
+                            .unwrap_or_default();
+                        let line_patch = if !selected_vec.is_empty() {
+                            Some(hunk.to_patch(&old_path, &new_path, Some(&selected_vec), staged))
+                        } else {
+                            None
+                        };
 
                         v_flex()
                             .mb_2()
@@ -478,6 +824,34 @@ impl GitPanel {
                                     .child(
                                         h_flex()
                                             .gap_1()
+                                            .when_some(line_patch, |h, lp| {
+                                                h.child(
+                                                    Button::new(("line-stage", hi))
+                                                        .xsmall()
+                                                        .primary()
+                                                        .label(if staged {
+                                                            format!("Unstage {sel_count} Line(s)")
+                                                        } else {
+                                                            format!("Stage {sel_count} Line(s)")
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(repo) = this.repo(cx) {
+                                                                    let res = if staged {
+                                                                        repo.unstage_patch(&lp)
+                                                                    } else {
+                                                                        repo.stage_patch(&lp)
+                                                                    };
+                                                                    if let Err(err) = res {
+                                                                        this.banner =
+                                                                            Some(format!("{err}"));
+                                                                    }
+                                                                    this.refresh_status_only(cx);
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                            })
                                             .child(
                                                 Button::new(("hunk-stage", hi))
                                                     .xsmall()
@@ -528,7 +902,12 @@ impl GitPanel {
                             )
                             .child(match self.diff_mode {
                                 DiffViewMode::Unified => v_flex()
-                                    .children(hunk.lines.iter().map(|line| {
+                                    .children(hunk.lines.iter().enumerate().map(|(li, line)| {
+                                        let selectable = line.kind != DiffLineKind::Context;
+                                        let checked = self
+                                            .selected_hunk_lines
+                                            .get(&hi)
+                                            .is_some_and(|s| s.contains(&li));
                                         let (prefix, bg) = match line.kind {
                                             DiffLineKind::Added => {
                                                 ("+", theme.success.opacity(0.16))
@@ -541,12 +920,42 @@ impl GitPanel {
                                             }
                                         };
                                         h_flex()
+                                            .id(("uni-ln", hi * 10000 + li))
                                             .px_2()
-                                            .bg(bg)
+                                            .bg(if checked {
+                                                theme.primary.opacity(0.22)
+                                            } else {
+                                                bg
+                                            })
                                             .gap_2()
+                                            .when(selectable, |r| {
+                                                r.cursor_pointer().on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        let set = this
+                                                            .selected_hunk_lines
+                                                            .entry(hi)
+                                                            .or_default();
+                                                        if !set.remove(&li) {
+                                                            set.insert(li);
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                            })
+                                            .child(
+                                                div().w(px(22.0)).text_color(theme.info).child(
+                                                    if !selectable {
+                                                        "   "
+                                                    } else if checked {
+                                                        "[x]"
+                                                    } else {
+                                                        "[ ]"
+                                                    },
+                                                ),
+                                            )
                                             .child(
                                                 div()
-                                                    .w(px(36.0))
+                                                    .w(px(34.0))
                                                     .text_color(theme.muted_foreground)
                                                     .child(
                                                         line.old_line
@@ -556,7 +965,7 @@ impl GitPanel {
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(36.0))
+                                                    .w(px(34.0))
                                                     .text_color(theme.muted_foreground)
                                                     .child(
                                                         line.new_line
@@ -678,17 +1087,88 @@ impl GitPanel {
         let theme = cx.theme();
         let staged: Vec<_> = self.status.staged_files().into_iter().cloned().collect();
         let unstaged: Vec<_> = self.status.unstaged_files().into_iter().cloned().collect();
+        let confirm_destructive = self.workbench.read(cx).config.git.confirm_destructive;
+
+        // Filter unstaged files by active non-default changelist if one is selected
+        let active_cl = self.changelists.get(self.active_changelist).cloned();
+        let filtered_unstaged: Vec<_> = match active_cl.as_ref() {
+            Some(cl) if !cl.is_default => unstaged
+                .into_iter()
+                .filter(|f| cl.paths.contains(&f.path))
+                .collect(),
+            _ => unstaged,
+        };
 
         h_flex()
             .flex_1()
             .size_full()
             .child(
-                // Left column: Local Changes + Commit box
                 v_flex()
-                    .w(px(310.0))
+                    .w(px(330.0))
                     .h_full()
                     .border_r_1()
                     .border_color(theme.border)
+                    .child(
+                        // Changelist bar
+                        v_flex()
+                            .p_2()
+                            .gap_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .bg(theme.sidebar)
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .children(self.changelists.iter().enumerate().map(|(ci, cl)| {
+                                        let active = ci == self.active_changelist;
+                                        Button::new(("cl-btn", ci))
+                                            .xsmall()
+                                            .label(if active {
+                                                format!("[{}]", cl.name)
+                                            } else {
+                                                cl.name.clone()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.active_changelist = ci;
+                                                cx.notify();
+                                            }))
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(div().flex_1().child(Input::new(&self.new_cl_input).small()))
+                                    .child(
+                                        Button::new("cl-add")
+                                            .xsmall()
+                                            .outline()
+                                            .label("+List")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let name = this
+                                                    .new_cl_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if !name.is_empty() {
+                                                    this.changelists.push(Changelist {
+                                                        id: Uuid::new_v4(),
+                                                        name,
+                                                        is_default: false,
+                                                        paths: Vec::new(),
+                                                    });
+                                                    this.active_changelist =
+                                                        this.changelists.len() - 1;
+                                                    this.new_cl_input.update(cx, |i, cx| {
+                                                        i.set_value("", window, cx);
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
                     .child(
                         div()
                             .id("git-changes-list")
@@ -751,7 +1231,10 @@ impl GitPanel {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format!("Unstaged / Untracked ({})", unstaged.len())),
+                                            .child(format!(
+                                                "Unstaged / Untracked ({})",
+                                                filtered_unstaged.len()
+                                            )),
                                     )
                                     .child(
                                         Button::new("git-shelve")
@@ -763,11 +1246,13 @@ impl GitPanel {
                                             })),
                                     ),
                             )
-                            .children(unstaged.into_iter().enumerate().map(|(ix, f)| {
+                            .children(filtered_unstaged.into_iter().enumerate().map(|(ix, f)| {
                                 let p_sel = f.path.clone();
                                 let p_st = f.path.clone();
                                 let p_rev = f.path.clone();
+                                let p_cl = f.path.clone();
                                 let is_untracked = f.is_untracked();
+                                let has_custom_cl = self.changelists.len() > 1;
                                 h_flex()
                                     .id(("un-file", ix))
                                     .px_1()
@@ -794,6 +1279,31 @@ impl GitPanel {
                                     .child(
                                         h_flex()
                                             .gap_1()
+                                            .when(has_custom_cl, |h| {
+                                                h.child(
+                                                    Button::new(("mv-cl", ix))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("CL")
+                                                        .tooltip("Assign file to last custom changelist")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(cl) =
+                                                                    this.changelists.last_mut()
+                                                                {
+                                                                    if !cl.paths.contains(&p_cl) {
+                                                                        cl.paths.push(p_cl.clone());
+                                                                    }
+                                                                    this.banner = Some(format!(
+                                                                        "Assigned {} to changelist '{}'",
+                                                                        p_cl, cl.name
+                                                                    ));
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            })
                                             .child(
                                                 Button::new(("stage-f", ix))
                                                     .xsmall()
@@ -801,7 +1311,8 @@ impl GitPanel {
                                                     .label("+")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if let Some(repo) = this.repo(cx) {
-                                                            let _ = repo.stage_files(&[p_st.as_str()]);
+                                                            let _ =
+                                                                repo.stage_files(&[p_st.as_str()]);
                                                             this.refresh_status_only(cx);
                                                         }
                                                     })),
@@ -815,7 +1326,16 @@ impl GitPanel {
                                                         .tooltip("Revert tracked file changes")
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
-                                                                if let Some(repo) = this.repo(cx) {
+                                                                if confirm_destructive {
+                                                                    this.pending_confirm = Some(
+                                                                        PendingDestructive::RevertFile(
+                                                                            p_rev.clone(),
+                                                                        ),
+                                                                    );
+                                                                    cx.notify();
+                                                                } else if let Some(repo) =
+                                                                    this.repo(cx)
+                                                                {
                                                                     let _ = repo
                                                                         .revert_worktree_files(&[
                                                                             p_rev.as_str(),
@@ -830,7 +1350,6 @@ impl GitPanel {
                             })),
                     )
                     .child(
-                        // Commit Box
                         v_flex()
                             .p_2()
                             .gap_1()
@@ -889,12 +1408,10 @@ impl GitPanel {
             rgb(0x7aa2f7).into(),
         ];
 
-        // IDEA 3-column layout: Branches/Tags | Paginated Commit Graph | Commit Details
         h_flex()
             .flex_1()
             .size_full()
             .child(
-                // Left column: Branches & Tags
                 v_flex()
                     .w(px(210.0))
                     .h_full()
@@ -913,12 +1430,19 @@ impl GitPanel {
                                     .primary()
                                     .label("+Br")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let name = this.new_branch_input.read(cx).value().trim().to_string();
+                                        let name = this
+                                            .new_branch_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
                                         if !name.is_empty() {
                                             if let Some(repo) = this.repo(cx) {
                                                 match repo.create_branch(&name, None, true) {
                                                     Ok(_) => {
-                                                        this.banner = Some(format!("Switched to new branch '{name}'"));
+                                                        this.banner = Some(format!(
+                                                            "Switched to new branch '{name}'"
+                                                        ));
                                                         this.new_branch_input.update(cx, |i, cx| {
                                                             i.set_value("", window, cx);
                                                         });
@@ -948,7 +1472,10 @@ impl GitPanel {
                             )
                             .children(self.branches.iter().enumerate().map(|(bi, br)| {
                                 let name = br.name.clone();
-                                let label = if br.is_current {
+                                let name_del = br.name.clone();
+                                let is_cur = br.is_current;
+                                let is_remote = br.is_remote;
+                                let label = if is_cur {
                                     format!("* {}", br.name)
                                 } else {
                                     br.name.clone()
@@ -958,6 +1485,7 @@ impl GitPanel {
                                     .px_1()
                                     .py(px(2.0))
                                     .justify_between()
+                                    .items_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.list_active))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -978,13 +1506,43 @@ impl GitPanel {
                                         div()
                                             .text_xs()
                                             .truncate()
-                                            .font_weight(if br.is_current {
+                                            .font_weight(if is_cur {
                                                 FontWeight::BOLD
                                             } else {
                                                 FontWeight::NORMAL
                                             })
                                             .child(label),
                                     )
+                                    .when(!is_cur && !is_remote, |h| {
+                                        h.child(
+                                            Button::new(("br-del", bi))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("×")
+                                                .tooltip("Delete branch")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(repo) = this.repo(cx) {
+                                                        match repo.delete_branch(&name_del, false) {
+                                                            Ok(_) => {
+                                                                this.banner = Some(format!(
+                                                                    "Deleted branch {name_del}"
+                                                                ));
+                                                                this.refresh_all(cx);
+                                                            }
+                                                            Err(_) => {
+                                                                // Ask explicit confirmation before -D
+                                                                this.pending_confirm = Some(
+                                                                    PendingDestructive::ForceDeleteBranch(
+                                                                        name_del.clone(),
+                                                                    ),
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                        }
+                                                    }
+                                                })),
+                                        )
+                                    })
                             }))
                             .when(!self.tags.is_empty(), |d| {
                                 d.child(
@@ -1005,7 +1563,6 @@ impl GitPanel {
                     ),
             )
             .child(
-                // Middle column: Filter + Paginated Commit Graph
                 v_flex()
                     .flex_1()
                     .h_full()
@@ -1066,30 +1623,39 @@ impl GitPanel {
                                         }
                                     }))
                                     .child(
-                                        // Native GPUI Canvas drawing lane lines & commit dot
                                         canvas(
                                             |_, _, _| (),
                                             move |bounds, _, window, _| {
                                                 let mid_y = bounds.origin.y + bounds.size.height * 0.5;
                                                 for edge in &edges {
-                                                    let ec = lane_colors[edge.color_idx % lane_colors.len()];
-                                                    let x1 = bounds.origin.x + px((edge.from_lane * 14 + 7) as f32);
-                                                    let x2 = bounds.origin.x + px((edge.to_lane * 14 + 7) as f32);
+                                                    let ec =
+                                                        lane_colors[edge.color_idx % lane_colors.len()];
+                                                    let x1 = bounds.origin.x
+                                                        + px((edge.from_lane * 14 + 7) as f32);
+                                                    let x2 = bounds.origin.x
+                                                        + px((edge.to_lane * 14 + 7) as f32);
                                                     let mut builder = PathBuilder::stroke(px(1.6));
                                                     builder.move_to(point(x1, bounds.origin.y));
-                                                    builder.line_to(point(x2, bounds.origin.y + bounds.size.height));
+                                                    builder.line_to(point(
+                                                        x2,
+                                                        bounds.origin.y + bounds.size.height,
+                                                    ));
                                                     if let Ok(path) = builder.build() {
                                                         window.paint_path(path, ec);
                                                     }
                                                 }
-                                                let cx_pt = bounds.origin.x + px((lane * 14 + 7) as f32);
-                                                window.paint_quad(fill(
-                                                    Bounds::new(
-                                                        point(cx_pt - px(3.5), mid_y - px(3.5)),
-                                                        size(px(7.0), px(7.0)),
-                                                    ),
-                                                    color,
-                                                ).corner_radii(px(3.5)));
+                                                let cx_pt =
+                                                    bounds.origin.x + px((lane * 14 + 7) as f32);
+                                                window.paint_quad(
+                                                    fill(
+                                                        Bounds::new(
+                                                            point(cx_pt - px(3.5), mid_y - px(3.5)),
+                                                            size(px(7.0), px(7.0)),
+                                                        ),
+                                                        color,
+                                                    )
+                                                    .corner_radii(px(3.5)),
+                                                );
                                             },
                                         )
                                         .w(px(lane_width))
@@ -1127,7 +1693,6 @@ impl GitPanel {
                     ),
             )
             .child(
-                // Right column: Selected Commit Details & Changed Files
                 v_flex()
                     .w(px(280.0))
                     .h_full()
@@ -1143,6 +1708,7 @@ impl GitPanel {
                         Some(det) => {
                             let oid_cp = det.commit.oid.clone();
                             let oid_rv = det.commit.oid.clone();
+                            let oid_rst = det.commit.oid.clone();
                             v_flex()
                                 .gap_2()
                                 .child(
@@ -1163,6 +1729,7 @@ impl GitPanel {
                                 .child(
                                     h_flex()
                                         .gap_1()
+                                        .flex_wrap()
                                         .child(
                                             Button::new("cm-cp")
                                                 .xsmall()
@@ -1172,7 +1739,8 @@ impl GitPanel {
                                                     if let Some(repo) = this.repo(cx) {
                                                         match repo.cherry_pick(&oid_cp) {
                                                             Ok(_) => {
-                                                                this.banner = Some("Cherry-pick applied".into());
+                                                                this.banner =
+                                                                    Some("Cherry-pick applied".into());
                                                                 this.refresh_all(cx);
                                                             }
                                                             Err(e) => {
@@ -1192,7 +1760,9 @@ impl GitPanel {
                                                     if let Some(repo) = this.repo(cx) {
                                                         match repo.revert_commit(&oid_rv) {
                                                             Ok(_) => {
-                                                                this.banner = Some("Revert commit created".into());
+                                                                this.banner = Some(
+                                                                    "Revert commit created".into(),
+                                                                );
                                                                 this.refresh_all(cx);
                                                             }
                                                             Err(e) => {
@@ -1201,6 +1771,21 @@ impl GitPanel {
                                                             }
                                                         }
                                                     }
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("cm-rst")
+                                                .xsmall()
+                                                .danger()
+                                                .label("Reset --hard")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    // Always confirm reset --hard!
+                                                    this.pending_confirm = Some(
+                                                        PendingDestructive::ResetHard(
+                                                            oid_rst.clone(),
+                                                        ),
+                                                    );
+                                                    cx.notify();
                                                 })),
                                         ),
                                 )
@@ -1214,11 +1799,7 @@ impl GitPanel {
                                     h_flex()
                                         .gap_1()
                                         .text_xs()
-                                        .child(
-                                            div()
-                                                .text_color(theme.info)
-                                                .child(cf.status),
-                                        )
+                                        .child(div().text_color(theme.info).child(cf.status))
                                         .child(div().truncate().child(cf.path))
                                 }))
                                 .into_any_element()
@@ -1276,8 +1857,9 @@ impl GitPanel {
                                             .format_comments_for_agent();
                                         if !md.is_empty() {
                                             cx.write_to_clipboard(ClipboardItem::new_string(md));
-                                            this.banner =
-                                                Some("Copied Agent review feedback to clipboard".into());
+                                            this.banner = Some(
+                                                "Copied Agent review feedback to clipboard".into(),
+                                            );
                                             cx.notify();
                                         }
                                     })),
@@ -1371,7 +1953,12 @@ impl GitPanel {
                                     .outline()
                                     .label("Add Comment for Agent")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let body = this.review_comment_input.read(cx).value().trim().to_string();
+                                        let body = this
+                                            .review_comment_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
                                         let path = this
                                             .selected_file
                                             .as_ref()
@@ -1400,112 +1987,587 @@ impl GitPanel {
             .into_any_element()
     }
 
-    fn render_stashes_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_conflicts_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        h_flex()
+        let conflicted: Vec<_> = self.status.conflicted_files().into_iter().cloned().collect();
+        let mono_font = self
+            .workbench
+            .read(cx)
+            .config
+            .appearance
+            .mono_font_family
+            .clone();
+        let preview_text = if self.conflict_file.is_some() {
+            resolve_conflict_content(&self.conflict_raw, &self.conflict_choices)
+        } else {
+            String::new()
+        };
+
+        v_flex()
             .flex_1()
             .size_full()
             .p_2()
-            .gap_4()
+            .gap_2()
             .child(
-                v_flex()
-                    .flex_1()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("Git Stashes ({})", self.stashes.len())),
-                            )
-                            .child(
-                                Button::new("stash-push")
-                                    .xsmall()
-                                    .outline()
-                                    .label("Stash Working Tree")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(repo) = this.repo(cx) {
-                                            let _ = repo.stash_push(Some("HandsDown stash"), true);
-                                            this.refresh_all(cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .children(self.stashes.iter().enumerate().map(|(si, st)| {
-                        let r = st.reference.clone();
-                        h_flex()
-                            .justify_between()
-                            .p_1()
-                            .rounded_sm()
-                            .bg(theme.secondary)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .child(format!("{}: {}", st.reference, st.message)),
-                            )
-                            .child(
-                                Button::new(("stash-pop", si))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Pop")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(repo) = this.repo(cx) {
-                                            match repo.stash_apply(&r, true) {
-                                                Ok(_) => this.refresh_all(cx),
-                                                Err(e) => {
-                                                    this.banner = Some(format!("{e}"));
-                                                    cx.notify();
-                                                }
-                                            }
-                                        }
-                                    })),
-                            )
-                    })),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .gap_2()
+                h_flex()
+                    .justify_between()
+                    .items_center()
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!(
-                                "HandsDown Shelves ({}) — Independent of Git Stash",
-                                self.shelves.len()
+                                "3-Pane Merge Conflict Resolver ({} conflicted files)",
+                                conflicted.len()
                             )),
                     )
-                    .children(self.shelves.iter().enumerate().map(|(si, sh)| {
-                        let patch = sh.unified_patch.clone();
-                        h_flex()
-                            .justify_between()
-                            .p_1()
-                            .rounded_sm()
-                            .bg(theme.secondary)
-                            .child(div().text_xs().child(sh.name.clone()))
+                    .when(self.conflict_file.is_some(), |h| {
+                        h.child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("cf-save")
+                                        .xsmall()
+                                        .outline()
+                                        .label("Save Resolved")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_resolved_conflict(false, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cf-save-stage")
+                                        .xsmall()
+                                        .primary()
+                                        .label("Save & Mark Resolved (git add)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_resolved_conflict(true, cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(conflicted.into_iter().enumerate().map(|(ci, f)| {
+                        let p = f.path.clone();
+                        Button::new(("cf-file", ci))
+                            .xsmall()
+                            .outline()
+                            .label(f.path)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_conflict_file(p.clone(), cx);
+                            }))
+                    })),
+            )
+            .child(if self.conflict_blocks.is_empty() {
+                div()
+                    .flex_1()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("No active merge conflict blocks. Conflicted files appear above automatically during merge/rebase conflicts.")
+                    .into_any_element()
+            } else {
+                div()
+                    .id("cf-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .font_family(mono_font)
+                    .text_xs()
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .children(self.conflict_blocks.iter().enumerate().map(|(bi, blk)| {
+                                let choice = self.conflict_choices.get(bi).copied().flatten();
+                                v_flex()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .rounded_sm()
+                                    .child(
+                                        h_flex()
+                                            .px_2()
+                                            .py_1()
+                                            .justify_between()
+                                            .bg(theme.secondary)
+                                            .child(div().child(format!(
+                                                "Conflict #{} (L{}-L{})",
+                                                bi + 1,
+                                                blk.start_line,
+                                                blk.end_line
+                                            )))
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new(("cf-ours", bi))
+                                                            .xsmall()
+                                                            .label(if choice == Some(ConflictChoice::Ours) {
+                                                                "[Accept Ours]"
+                                                            } else {
+                                                                "Accept Ours"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Some(slot) =
+                                                                        this.conflict_choices.get_mut(bi)
+                                                                    {
+                                                                        *slot = Some(
+                                                                            ConflictChoice::Ours,
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("cf-both", bi))
+                                                            .xsmall()
+                                                            .label(if choice == Some(ConflictChoice::Both) {
+                                                                "[Accept Both]"
+                                                            } else {
+                                                                "Accept Both"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Some(slot) =
+                                                                        this.conflict_choices.get_mut(bi)
+                                                                    {
+                                                                        *slot = Some(
+                                                                            ConflictChoice::Both,
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("cf-theirs", bi))
+                                                            .xsmall()
+                                                            .label(if choice == Some(ConflictChoice::Theirs) {
+                                                                "[Accept Theirs]"
+                                                            } else {
+                                                                "Accept Theirs"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Some(slot) =
+                                                                        this.conflict_choices.get_mut(bi)
+                                                                    {
+                                                                        *slot = Some(
+                                                                            ConflictChoice::Theirs,
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        // 3 columns: Ours | Base/Result | Theirs
+                                        h_flex()
+                                            .w_full()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .p_2()
+                                                    .bg(theme.info.opacity(0.08))
+                                                    .border_r_1()
+                                                    .border_color(theme.border)
+                                                    .child(
+                                                        div()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child(format!("OURS ({})", blk.ours_label)),
+                                                    )
+                                                    .child(div().child(blk.ours.clone())),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .p_2()
+                                                    .bg(theme.success.opacity(0.08))
+                                                    .border_r_1()
+                                                    .border_color(theme.border)
+                                                    .child(
+                                                        div()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child("RESULT"),
+                                                    )
+                                                    .child(div().child(match choice {
+                                                        Some(ConflictChoice::Ours) => {
+                                                            blk.ours.clone()
+                                                        }
+                                                        Some(ConflictChoice::Theirs) => {
+                                                            blk.theirs.clone()
+                                                        }
+                                                        Some(ConflictChoice::Both) => {
+                                                            format!("{}\n{}", blk.ours, blk.theirs)
+                                                        }
+                                                        None => blk
+                                                            .base
+                                                            .clone()
+                                                            .unwrap_or_else(|| "(unresolved)".into()),
+                                                    })),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .p_2()
+                                                    .bg(theme.warning.opacity(0.08))
+                                                    .child(
+                                                        div()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child(format!(
+                                                                "THEIRS ({})",
+                                                                blk.theirs_label
+                                                            )),
+                                                    )
+                                                    .child(div().child(blk.theirs.clone())),
+                                            ),
+                                    )
+                            }))
                             .child(
-                                Button::new(("shelf-apply", si))
+                                div()
+                                    .p_2()
+                                    .rounded_sm()
+                                    .bg(theme.secondary)
+                                    .child(format!("Merged File Preview ({} bytes)", preview_text.len())),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn render_rebase_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let todo = build_rebase_todo(&self.rebase_plan);
+
+        v_flex()
+            .flex_1()
+            .size_full()
+            .p_2()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Interactive Rebase Planner (Pick / Squash / Fixup / Drop)"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("rb-load-5")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Load Last 5")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_rebase_plan(5, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("rb-load-15")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Load Last 15")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_rebase_plan(15, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("rb-copy")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Copy Rebase Todo")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let script = build_rebase_todo(&this.rebase_plan);
+                                        cx.write_to_clipboard(ClipboardItem::new_string(script));
+                                        this.banner =
+                                            Some("Copied git-rebase-todo to clipboard".into());
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("rb-list")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .children(self.rebase_plan.iter().enumerate().map(|(ix, item)| {
+                        let len = self.rebase_plan.len();
+                        h_flex()
+                            .id(("rb-row", ix))
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(theme.border.opacity(0.4))
+                            .child(
+                                Button::new(("rb-act", ix))
+                                    .xsmall()
+                                    .outline()
+                                    .label(item.action.keyword())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(it) = this.rebase_plan.get_mut(ix) {
+                                            it.action = it.action.next();
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(("rb-up", ix))
                                     .xsmall()
                                     .ghost()
-                                    .label("Unshelve")
+                                    .label("↑")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(repo) = this.repo(cx) {
-                                            let res = repo.run_with_stdin(
-                                                &["apply", "--whitespace=nowarn", "-"],
-                                                Some(patch.as_bytes()),
-                                            );
-                                            if let Err(e) = res {
-                                                this.banner = Some(format!("{e}"));
-                                            } else {
-                                                this.banner = Some("Unshelved patch".into());
-                                                this.refresh_status_only(cx);
-                                            }
+                                        if ix > 0 {
+                                            this.rebase_plan.swap(ix, ix - 1);
+                                            cx.notify();
                                         }
                                     })),
                             )
+                            .child(
+                                Button::new(("rb-dn", ix))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("↓")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if ix + 1 < len {
+                                            this.rebase_plan.swap(ix, ix + 1);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.info)
+                                    .child(item.short_oid.clone()),
+                            )
+                            .child(div().flex_1().text_xs().truncate().child(item.subject.clone()))
                     })),
+            )
+            .when(!todo.is_empty(), |d| {
+                d.child(
+                    div()
+                        .p_2()
+                        .rounded_sm()
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .child(todo),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_tools_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        div()
+            .id("git-tools-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .p_2()
+            .child(
+                v_flex()
+                    .gap_4()
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(format!(
+                                                        "Git Stashes ({})",
+                                                        self.stashes.len()
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("stash-push")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label("Stash Working Tree")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(repo) = this.repo(cx) {
+                                                            let _ = repo.stash_push(
+                                                                Some("HandsDown stash"),
+                                                                true,
+                                                            );
+                                                            this.refresh_all(cx);
+                                                        }
+                                                    })),
+                                            ),
+                                    )
+                                    .children(self.stashes.iter().enumerate().map(|(si, st)| {
+                                        let r = st.reference.clone();
+                                        h_flex()
+                                            .justify_between()
+                                            .p_1()
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .child(div().text_xs().child(format!(
+                                                "{}: {}",
+                                                st.reference, st.message
+                                            )))
+                                            .child(
+                                                Button::new(("stash-pop", si))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Pop")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(repo) = this.repo(cx) {
+                                                            match repo.stash_apply(&r, true) {
+                                                                Ok(_) => this.refresh_all(cx),
+                                                                Err(e) => {
+                                                                    this.banner =
+                                                                        Some(format!("{e}"));
+                                                                    cx.notify();
+                                                                }
+                                                            }
+                                                        }
+                                                    })),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!(
+                                                "HandsDown Shelves ({}) — Independent of Git Stash",
+                                                self.shelves.len()
+                                            )),
+                                    )
+                                    .children(self.shelves.iter().enumerate().map(|(si, sh)| {
+                                        let patch = sh.unified_patch.clone();
+                                        h_flex()
+                                            .justify_between()
+                                            .p_1()
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .child(div().text_xs().child(sh.name.clone()))
+                                            .child(
+                                                Button::new(("shelf-apply", si))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Unshelve")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(repo) = this.repo(cx) {
+                                                            let res = repo.run_with_stdin(
+                                                                &[
+                                                                    "apply",
+                                                                    "--whitespace=nowarn",
+                                                                    "-",
+                                                                ],
+                                                                Some(patch.as_bytes()),
+                                                            );
+                                                            if let Err(e) = res {
+                                                                this.banner = Some(format!("{e}"));
+                                                            } else {
+                                                                this.banner =
+                                                                    Some("Unshelved patch".into());
+                                                                this.refresh_status_only(cx);
+                                                            }
+                                                        }
+                                                    })),
+                                            )
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!("Worktrees ({})", self.worktrees.len())),
+                                    )
+                                    .children(self.worktrees.iter().map(|wt| {
+                                        div()
+                                            .p_1()
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .text_xs()
+                                            .child(format!(
+                                                "{} [{}]",
+                                                wt.path,
+                                                wt.branch.as_deref().unwrap_or("detached")
+                                            ))
+                                    })),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!(
+                                                "Submodules ({})",
+                                                self.submodules.len()
+                                            )),
+                                    )
+                                    .children(self.submodules.iter().map(|sm| {
+                                        div()
+                                            .p_1()
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .text_xs()
+                                            .child(format!(
+                                                "{} {} ({})",
+                                                sm.status_char, sm.path, sm.description
+                                            ))
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Reflog (Last {})", self.reflog_entries.len())),
+                            )
+                            .children(self.reflog_entries.iter().take(20).map(|rf| {
+                                h_flex()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(div().text_color(theme.info).child(rf.short_oid.clone()))
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(rf.selector.clone()),
+                                    )
+                                    .child(div().truncate().child(rf.action.clone()))
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -1515,13 +2577,13 @@ impl Render for GitPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let branch_badge = self.branch_badge();
+        let conflict_count = self.status.conflicted_files().len();
 
         v_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
-                // Top Git toolbar
                 h_flex()
                     .px_2()
                     .h(px(32.0))
@@ -1538,9 +2600,9 @@ impl Render for GitPanel {
                                 Button::new("git-tab-chg")
                                     .xsmall()
                                     .label(if self.sub_tab == GitSubTab::Changes {
-                                        "[Local Changes]"
+                                        "[Changes]"
                                     } else {
-                                        "Local Changes"
+                                        "Changes"
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sub_tab = GitSubTab::Changes;
@@ -1577,16 +2639,45 @@ impl Render for GitPanel {
                                     })),
                             )
                             .child(
-                                Button::new("git-tab-stash")
+                                Button::new("git-tab-cf")
                                     .xsmall()
-                                    .label(if self.sub_tab == GitSubTab::StashesAndShelves {
-                                        "[Stash & Shelf]"
+                                    .label(if self.sub_tab == GitSubTab::Conflicts {
+                                        format!("[Conflicts ({conflict_count})]")
                                     } else {
-                                        "Stash & Shelf"
+                                        format!("Conflicts ({conflict_count})")
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sub_tab = GitSubTab::StashesAndShelves;
-                                        this.refresh_stashes_and_shelves(cx);
+                                        this.sub_tab = GitSubTab::Conflicts;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("git-tab-rb")
+                                    .xsmall()
+                                    .label(if self.sub_tab == GitSubTab::InteractiveRebase {
+                                        "[Rebase]"
+                                    } else {
+                                        "Rebase"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sub_tab = GitSubTab::InteractiveRebase;
+                                        if this.rebase_plan.is_empty() {
+                                            this.load_rebase_plan(10, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("git-tab-tools")
+                                    .xsmall()
+                                    .label(if self.sub_tab == GitSubTab::Tools {
+                                        "[Stash/Shelf/WT]"
+                                    } else {
+                                        "Stash/Shelf/WT"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sub_tab = GitSubTab::Tools;
+                                        this.refresh_tools(cx);
                                     })),
                             ),
                     )
@@ -1674,6 +2765,54 @@ impl Render for GitPanel {
                             ),
                     ),
             )
+            .when_some(self.pending_confirm.clone(), |this, pending| {
+                let prompt = match pending {
+                    PendingDestructive::RevertFile(p) => {
+                        format!("Confirm destructive revert: discard uncommitted changes in '{p}'?")
+                    }
+                    PendingDestructive::ResetHard(oid) => {
+                        format!("Confirm destructive git reset --hard {oid}? Uncommitted changes will be lost!")
+                    }
+                    PendingDestructive::ForceDeleteBranch(br) => {
+                        format!("Branch '{br}' is unmerged. Force delete with git branch -D?")
+                    }
+                };
+                this.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .bg(theme.danger.opacity(0.18))
+                        .border_b_1()
+                        .border_color(theme.danger)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(prompt),
+                        )
+                        .child(
+                            Button::new("destr-yes")
+                                .xsmall()
+                                .danger()
+                                .label("Confirm")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.execute_confirmed_destructive(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("destr-no")
+                                .xsmall()
+                                .outline()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pending_confirm = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when_some(self.banner.clone(), |this, msg| {
                 this.child(
                     div()
@@ -1690,7 +2829,9 @@ impl Render for GitPanel {
                 GitSubTab::Changes => self.render_changes_tab(cx),
                 GitSubTab::LogGraph => self.render_log_graph_tab(cx),
                 GitSubTab::Review => self.render_review_tab(cx),
-                GitSubTab::StashesAndShelves => self.render_stashes_tab(cx),
+                GitSubTab::Conflicts => self.render_conflicts_tab(cx),
+                GitSubTab::InteractiveRebase => self.render_rebase_tab(cx),
+                GitSubTab::Tools => self.render_tools_tab(cx),
             })
     }
 }

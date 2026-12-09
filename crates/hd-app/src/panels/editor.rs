@@ -7,8 +7,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hd_core::CancelToken;
 use hd_fs::{
-    DecodedTextMeta, FileFingerprint, LargeFileLine, LargeFileReader, SaveOutcome, TailUpdate,
-    detect_language_from_path, format_with_external_tool, load_document, save_document_safe,
+    DecodedTextMeta, DocumentSymbol, FileFingerprint, LargeFileLine, LargeFileReader, SaveOutcome,
+    TailUpdate, detect_language_from_path, extract_symbols, format_with_external_tool,
+    load_document, save_document_safe,
 };
 use std::path::PathBuf;
 
@@ -46,6 +47,8 @@ pub struct EditorPanel {
     active_index: Option<usize>,
     goto_input: Entity<InputState>,
     show_goto_bar: bool,
+    show_outline: bool,
+    outline_symbols: Vec<DocumentSymbol>,
     large_search_input: Entity<InputState>,
     status_notice: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -130,6 +133,8 @@ impl EditorPanel {
             active_index: None,
             goto_input,
             show_goto_bar: false,
+            show_outline: false,
+            outline_symbols: Vec::new(),
             large_search_input,
             status_notice: None,
             _subscriptions: subs,
@@ -433,6 +438,19 @@ impl EditorPanel {
         }
     }
 
+    pub fn refresh_outline(&mut self, cx: &App) {
+        self.outline_symbols.clear();
+        let Some(ix) = self.active_index else { return };
+        let Some(tab) = self.tabs.get(ix) else { return };
+        if let TabBody::Code {
+            editor, language, ..
+        } = &tab.body
+        {
+            let text = editor.read(cx).value();
+            self.outline_symbols = extract_symbols(language, &text);
+        }
+    }
+
     pub fn jump_to_line(&mut self, one_based_line: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.active_index else { return };
         let Some(tab) = self.tabs.get_mut(ix) else {
@@ -715,6 +733,20 @@ impl Render for EditorPanel {
                                     })),
                             )
                             .child(
+                                Button::new("ed-outline")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if self.show_outline { "[Outline]" } else { "Outline" })
+                                    .tooltip("On-demand Symbol Outline for current file")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_outline = !this.show_outline;
+                                        if this.show_outline {
+                                            this.refresh_outline(cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
                                 Button::new("ed-copy-ref")
                                     .xsmall()
                                     .ghost()
@@ -819,14 +851,94 @@ impl Render for EditorPanel {
                     )
                     .into_any_element(),
                 Some(tab) => match &tab.body {
-                    TabBody::Code { editor, .. } => div()
+                    TabBody::Code { editor, .. } => h_flex()
                         .flex_1()
                         .size_full()
                         .child(
-                            Editor::new(editor)
-                                .bordered(false)
-                                .h(relative(1.0)),
+                            div()
+                                .flex_1()
+                                .size_full()
+                                .child(Editor::new(editor).bordered(false).h(relative(1.0))),
                         )
+                        .when(self.show_outline, |h| {
+                            let syms = self.outline_symbols.clone();
+                            h.child(
+                                v_flex()
+                                    .w(px(230.0))
+                                    .h_full()
+                                    .bg(theme.sidebar)
+                                    .border_l_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        h_flex()
+                                            .px_2()
+                                            .py_1()
+                                            .justify_between()
+                                            .border_b_1()
+                                            .border_color(theme.border)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(format!("Outline ({})", syms.len())),
+                                            )
+                                            .child(
+                                                Button::new("ed-outline-ref")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("↻")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_outline(cx);
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ed-outline-scroll")
+                                            .flex_1()
+                                            .overflow_y_scroll()
+                                            .p_1()
+                                            .children(syms.into_iter().enumerate().map(
+                                                |(si, sym)| {
+                                                    let ln = sym.line;
+                                                    h_flex()
+                                                        .id(("sym-row", si))
+                                                        .pl(px((sym.depth * 10 + 4) as f32))
+                                                        .pr_1()
+                                                        .py(px(2.0))
+                                                        .gap_1()
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme.list_active))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.jump_to_line(ln, window, cx);
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.info)
+                                                                .child(sym.kind.badge()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .text_xs()
+                                                                .truncate()
+                                                                .child(sym.name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(format!("{ln}")),
+                                                        )
+                                                },
+                                            )),
+                                    ),
+                            )
+                        })
                         .into_any_element(),
                     TabBody::LargeFile {
                         reader,

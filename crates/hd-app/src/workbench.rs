@@ -121,10 +121,18 @@ impl WorkbenchView {
             }
         }));
 
-        // Non-blocking startup: defer WSL discovery, FS watcher, and initial Git status!
+        // Non-blocking startup: defer ConPTY spawn, WSL discovery, FS watcher, and initial Git status!
         let wb_bg = workbench.clone();
         let git_bg = git.clone();
+        let term_bg = terminal.clone();
         cx.spawn(async move |_, cx| {
+            // Defer initial terminal ConPTY spawn past first frame paint
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+            let _ = term_bg.update(cx, |t, cx| {
+                t.ensure_initial_tab(cx);
+            });
             let wsl_profiles = cx
                 .background_executor()
                 .spawn(async move { hd_terminal::discover_wsl_profiles() })
@@ -139,19 +147,24 @@ impl WorkbenchView {
         })
         .detach();
 
-        // Lightweight event-coalescing UI ticker (only repaints when dirty generation advances)
+        // Adaptive-backoff event-coalescing ticker: 16ms during active terminal output,
+        // backing off to 250ms when completely idle so idle CPU stays near 0%.
         cx.spawn(async move |this, cx| {
+            let mut interval_ms: u64 = 16;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(50))
+                    .timer(Duration::from_millis(interval_ms))
                     .await;
-                let ok = this.update(cx, |this, cx| {
-                    this.terminal.update(cx, |t, cx| t.poll_dirty(cx));
+                let res = this.update(cx, |this, cx| {
+                    let term_dirty = this.terminal.update(cx, |t, cx| t.poll_dirty(cx));
                     this.workbench.update(cx, |wb, cx| wb.poll_watcher(cx));
                     this.editor.update(cx, |ed, cx| ed.poll_large_file_tail(cx));
+                    term_dirty
                 });
-                if ok.is_err() {
-                    break;
+                match res {
+                    Ok(true) => interval_ms = 16,
+                    Ok(false) => interval_ms = (interval_ms.saturating_mul(2)).min(250),
+                    Err(_) => break,
                 }
             }
         })

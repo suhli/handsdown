@@ -42,6 +42,60 @@ pub struct ReflogEntry {
     pub action: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmoduleInfo {
+    pub status_char: char,
+    pub oid: String,
+    pub path: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RebaseAction {
+    Pick,
+    Reword,
+    Squash,
+    Fixup,
+    Drop,
+}
+
+impl RebaseAction {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Pick => "pick",
+            Self::Reword => "reword",
+            Self::Squash => "squash",
+            Self::Fixup => "fixup",
+            Self::Drop => "drop",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Pick => Self::Squash,
+            Self::Squash => Self::Fixup,
+            Self::Fixup => Self::Drop,
+            Self::Drop => Self::Pick,
+            Self::Reword => Self::Squash,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebasePlanItem {
+    pub oid: String,
+    pub short_oid: String,
+    pub subject: String,
+    pub action: RebaseAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Ours,
+    Theirs,
+    Both,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetMode {
     Soft,
@@ -280,6 +334,185 @@ impl GitRepo {
             }
         }
         Ok(out)
+    }
+
+    pub fn list_submodules(&self) -> Result<Vec<SubmoduleInfo>> {
+        let out = self.run(&["submodule", "status"])?;
+        if !out.success() {
+            return Ok(Vec::new());
+        }
+        let mut res = Vec::new();
+        for line in out.stdout_string().lines() {
+            if line.len() < 42 {
+                continue;
+            }
+            let status_char = line.chars().next().unwrap_or(' ');
+            let rest = line[1..].trim();
+            let mut parts = rest.splitn(3, ' ');
+            let oid = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            let description = parts.next().unwrap_or("").to_string();
+            if !path.is_empty() {
+                res.push(SubmoduleInfo {
+                    status_char,
+                    oid,
+                    path,
+                    description,
+                });
+            }
+        }
+        Ok(res)
+    }
+
+    pub fn add_worktree(&self, path: &str, branch: &str) -> Result<String> {
+        self.run_checked(&["worktree", "add", path, branch])
+    }
+
+    pub fn remove_worktree(&self, path: &str, force: bool) -> Result<String> {
+        if force {
+            self.run_checked(&["worktree", "remove", "--force", path])
+        } else {
+            self.run_checked(&["worktree", "remove", path])
+        }
+    }
+
+    /// Loads the last `count` linear commits from HEAD in oldest-first order for Interactive Rebase.
+    pub fn load_rebase_candidates(&self, count: usize) -> Result<Vec<RebasePlanItem>> {
+        let lim = format!("-n{}", count.clamp(1, 50));
+        let raw = self.run_checked(&["log", &lim, "--reverse", "--format=%H%x1f%h%x1f%s"])?;
+        let mut items = Vec::new();
+        for line in raw.lines() {
+            let parts: Vec<&str> = line.split('\x1f').collect();
+            if parts.len() >= 3 {
+                items.push(RebasePlanItem {
+                    oid: parts[0].to_string(),
+                    short_oid: parts[1].to_string(),
+                    subject: parts[2].to_string(),
+                    action: RebaseAction::Pick,
+                });
+            }
+        }
+        Ok(items)
+    }
+}
+
+/// Formats an ordered list of RebasePlanItems into a standard git-rebase-todo script.
+pub fn build_rebase_todo(items: &[RebasePlanItem]) -> String {
+    let mut out = String::new();
+    for item in items {
+        out.push_str(&format!(
+            "{} {} {}\n",
+            item.action.keyword(),
+            item.short_oid,
+            item.subject
+        ));
+    }
+    out
+}
+
+/// Applies per-block conflict choices to a conflicted file content without altering surrounding lines.
+pub fn resolve_conflict_content(content: &str, choices: &[Option<ConflictChoice>]) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let blocks = parse_conflict_blocks(content);
+    if blocks.is_empty() {
+        return content.to_string();
+    }
+    let had_trailing_newline = content.ends_with('\n');
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+    let mut cursor = 0usize;
+
+    for (bi, block) in blocks.iter().enumerate() {
+        let start_idx = block.start_line.saturating_sub(1);
+        let end_idx = block.end_line; // exclusive (1-based end_line)
+        while cursor < start_idx && cursor < lines.len() {
+            out_lines.push(lines[cursor].to_string());
+            cursor += 1;
+        }
+        match choices.get(bi).copied().flatten() {
+            Some(ConflictChoice::Ours) => {
+                if !block.ours.is_empty() {
+                    out_lines.push(block.ours.clone());
+                }
+            }
+            Some(ConflictChoice::Theirs) => {
+                if !block.theirs.is_empty() {
+                    out_lines.push(block.theirs.clone());
+                }
+            }
+            Some(ConflictChoice::Both) => {
+                if !block.ours.is_empty() {
+                    out_lines.push(block.ours.clone());
+                }
+                if !block.theirs.is_empty() {
+                    out_lines.push(block.theirs.clone());
+                }
+            }
+            None => {
+                // Leave unresolved block intact
+                for line in &lines[start_idx..end_idx.min(lines.len())] {
+                    out_lines.push((*line).to_string());
+                }
+            }
+        }
+        cursor = end_idx.min(lines.len());
+    }
+
+    while cursor < lines.len() {
+        out_lines.push(lines[cursor].to_string());
+        cursor += 1;
+    }
+
+    let mut joined = out_lines.join("\n");
+    if had_trailing_newline && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_resolves_three_way_merge_conflicts_cleanly() {
+        let conflicted = "header\n<<<<<<< HEAD\nlet x = 1;\n||||||| base\nlet x = 0;\n=======\nlet x = 2;\n>>>>>>> feature\nfooter\n";
+        let blocks = parse_conflict_blocks(conflicted);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].ours, "let x = 1;");
+        assert_eq!(blocks[0].base.as_deref(), Some("let x = 0;"));
+        assert_eq!(blocks[0].theirs, "let x = 2;");
+
+        assert_eq!(
+            resolve_conflict_content(conflicted, &[Some(ConflictChoice::Ours)]),
+            "header\nlet x = 1;\nfooter\n"
+        );
+        assert_eq!(
+            resolve_conflict_content(conflicted, &[Some(ConflictChoice::Theirs)]),
+            "header\nlet x = 2;\nfooter\n"
+        );
+        assert_eq!(
+            resolve_conflict_content(conflicted, &[Some(ConflictChoice::Both)]),
+            "header\nlet x = 1;\nlet x = 2;\nfooter\n"
+        );
+    }
+
+    #[test]
+    fn formats_interactive_rebase_todo() {
+        let todo = build_rebase_todo(&[
+            RebasePlanItem {
+                oid: "1111111".into(),
+                short_oid: "1111111".into(),
+                subject: "feat: first".into(),
+                action: RebaseAction::Pick,
+            },
+            RebasePlanItem {
+                oid: "2222222".into(),
+                short_oid: "2222222".into(),
+                subject: "fix: typo".into(),
+                action: RebaseAction::Fixup,
+            },
+        ]);
+        assert_eq!(todo, "pick 1111111 feat: first\nfixup 2222222 fix: typo\n");
     }
 }
 

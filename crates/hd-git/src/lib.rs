@@ -6,8 +6,9 @@ pub mod review;
 pub mod status;
 
 pub use branch::{
-    BlameLine, BranchInfo, ConflictBlock, ReflogEntry, ResetMode, StashEntry, WorktreeInfo,
-    parse_conflict_blocks,
+    BlameLine, BranchInfo, ConflictBlock, ConflictChoice, RebaseAction, RebasePlanItem,
+    ReflogEntry, ResetMode, StashEntry, SubmoduleInfo, WorktreeInfo, build_rebase_todo,
+    parse_conflict_blocks, resolve_conflict_content,
 };
 pub use cli::{GitRepo, discover_workspace_repos};
 pub use diff::{
