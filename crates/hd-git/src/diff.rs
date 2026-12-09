@@ -155,6 +155,79 @@ impl GitRepo {
         let spec = format!("{rev}:{path}");
         self.run_checked(&["show", &spec])
     }
+
+    /// Compares a specific revision (commit hash, branch, tag, or `HEAD`) against the
+    /// current working-tree file at `path`. Returns an empty-hunks `FileDiff` when identical.
+    pub fn diff_working_file_against_rev(&self, rev: &str, path: &str) -> Result<FileDiff> {
+        let out = self.run(&["diff", "--no-color", "--unified=3", rev, "--", path])?;
+        if out.success() {
+            let mut diffs = parse_unified_diff(&out.stdout_string());
+            if let Some(d) = diffs.pop() {
+                return Ok(d);
+            }
+            // Identical or untracked: verify whether the file existed at `rev`
+            let rev_text = self.show_file_at_rev(rev, path).ok();
+            let full = self.root().join(path);
+            let wt_text = self
+                .backend()
+                .read_file(&full)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok());
+            return match (rev_text, wt_text) {
+                (Some(old), Some(new)) if old != new => Ok(compute_text_diff(path, &old, &new)),
+                (None, Some(new)) => {
+                    let mut d = compute_text_diff(path, "", &new);
+                    d.is_new_file = true;
+                    Ok(d)
+                }
+                (Some(old), None) => {
+                    let mut d = compute_text_diff(path, &old, "");
+                    d.is_deleted_file = true;
+                    Ok(d)
+                }
+                _ => Ok(FileDiff {
+                    old_path: path.to_string(),
+                    new_path: path.to_string(),
+                    is_binary: false,
+                    is_new_file: false,
+                    is_deleted_file: false,
+                    hunks: Vec::new(),
+                }),
+            };
+        }
+        anyhow::bail!(
+            "git diff {} -- {} failed: {}",
+            rev,
+            path,
+            out.stderr_string().trim()
+        );
+    }
+
+    /// Returns the diff introduced by commit `oid` for a single `path` (handles root commits too).
+    pub fn diff_commit_file(&self, oid: &str, path: &str) -> Result<FileDiff> {
+        let raw = self.run_checked(&[
+            "show",
+            "--no-color",
+            "--unified=3",
+            "--format=",
+            oid,
+            "--",
+            path,
+        ])?;
+        let mut diffs = parse_unified_diff(&raw);
+        if let Some(d) = diffs.pop() {
+            Ok(d)
+        } else {
+            Ok(FileDiff {
+                old_path: path.to_string(),
+                new_path: path.to_string(),
+                is_binary: false,
+                is_new_file: false,
+                is_deleted_file: false,
+                hunks: Vec::new(),
+            })
+        }
+    }
 }
 
 pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {

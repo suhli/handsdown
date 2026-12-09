@@ -1,5 +1,5 @@
 use crate::perf_log::PerfSpan;
-use crate::state::{WorkbenchEvent, WorkbenchModel};
+use crate::state::{GitDiffTargetKind, WorkbenchEvent, WorkbenchModel};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -23,10 +23,33 @@ use uuid::Uuid;
 pub enum GitSubTab {
     Changes,
     LogGraph,
+    Compare,
     Review,
     Conflicts,
     InteractiveRebase,
     Tools,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComparePickerMode {
+    RevisionGraph,
+    Branches,
+    Tags,
+    FileHistory,
+}
+
+#[derive(Debug, Clone)]
+struct CompareState {
+    file_path: String,
+    picker_mode: ComparePickerMode,
+    file_only_graph: bool,
+    graph_state: GraphLayoutState,
+    graph_rows: Vec<GraphRow>,
+    loading_graph: bool,
+    selected_rev: Option<String>,
+    selected_label: Option<String>,
+    diff: Option<FileDiff>,
+    loading_diff: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +86,10 @@ pub struct GitPanel {
     graph_state: GraphLayoutState,
     graph_rows: Vec<GraphRow>,
     selected_commit: Option<CommitDetails>,
+    selected_commit_file: Option<String>,
+    commit_file_diff: Option<FileDiff>,
+    loading_commit_file_diff: bool,
+    compare: Option<CompareState>,
     review_files: Vec<ReviewFileSummary>,
     stashes: Vec<StashEntry>,
     shelves: Vec<ShelfEntry>,
@@ -182,6 +209,10 @@ impl GitPanel {
             graph_state: GraphLayoutState::new(),
             graph_rows: Vec::new(),
             selected_commit: None,
+            selected_commit_file: None,
+            commit_file_diff: None,
+            loading_commit_file_diff: false,
+            compare: None,
             review_files: Vec::new(),
             stashes: Vec::new(),
             shelves: Vec::new(),
@@ -242,6 +273,10 @@ impl GitPanel {
         self.graph_state = GraphLayoutState::new();
         self.graph_rows.clear();
         self.selected_commit = None;
+        self.selected_commit_file = None;
+        self.commit_file_diff = None;
+        self.loading_commit_file_diff = false;
+        self.compare = None;
         self.review_files.clear();
         self.stashes.clear();
         self.worktrees.clear();
@@ -433,6 +468,9 @@ impl GitPanel {
     fn load_commit_details(&mut self, oid: String, cx: &mut Context<Self>) {
         let Some(repo) = self.repo(cx) else { return };
         let epoch = self.generation;
+        self.selected_commit_file = None;
+        self.commit_file_diff = None;
+        self.loading_commit_file_diff = false;
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -451,6 +489,234 @@ impl GitPanel {
                     }
                     Err(err) => {
                         this.banner = Some(format!("Commit details error: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_commit_file_diff(&mut self, oid: String, file_path: String, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo(cx) else { return };
+        let epoch = self.generation;
+        self.selected_commit_file = Some(file_path.clone());
+        self.loading_commit_file_diff = true;
+        self.commit_file_diff = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let oid_bg = oid.clone();
+            let path_bg = file_path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("git.commit_file_diff", format!("{oid_bg}:{path_bg}"));
+                    repo.diff_commit_file(&oid_bg, &path_bg)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                this.loading_commit_file_diff = false;
+                match res {
+                    Ok(diff) => this.commit_file_diff = Some(diff),
+                    Err(err) => this.banner = Some(format!("Commit diff error: {err}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the Compare / File History view for a file triggered from the Workspace file tree.
+    pub fn open_file_history_compare(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        self.sub_tab = GitSubTab::Compare;
+        self.compare = Some(CompareState {
+            file_path: rel_path,
+            picker_mode: ComparePickerMode::FileHistory,
+            file_only_graph: true,
+            graph_state: GraphLayoutState::new(),
+            graph_rows: Vec::new(),
+            loading_graph: false,
+            selected_rev: None,
+            selected_label: None,
+            diff: None,
+            loading_diff: false,
+        });
+        self.refresh_status_only(cx);
+        self.reload_compare_graph(cx);
+        cx.notify();
+    }
+
+    /// Opens the `Diff with...` picker (HEAD / Revision Graph / Branch / Tag) for a file.
+    pub fn open_diff_with_picker(
+        &mut self,
+        rel_path: String,
+        target: GitDiffTargetKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.sub_tab = GitSubTab::Compare;
+        let picker_mode = match target {
+            GitDiffTargetKind::Head | GitDiffTargetKind::RevisionGraph => {
+                ComparePickerMode::RevisionGraph
+            }
+            GitDiffTargetKind::Branch => ComparePickerMode::Branches,
+            GitDiffTargetKind::Tag => ComparePickerMode::Tags,
+        };
+        self.compare = Some(CompareState {
+            file_path: rel_path.clone(),
+            picker_mode,
+            file_only_graph: false,
+            graph_state: GraphLayoutState::new(),
+            graph_rows: Vec::new(),
+            loading_graph: false,
+            selected_rev: None,
+            selected_label: None,
+            diff: None,
+            loading_diff: false,
+        });
+        self.refresh_status_only(cx);
+        if matches!(target, GitDiffTargetKind::Head) {
+            self.run_compare_against_rev("HEAD".into(), "HEAD".into(), false, cx);
+            self.reload_compare_graph(cx);
+        } else if matches!(target, GitDiffTargetKind::RevisionGraph) {
+            self.reload_compare_graph(cx);
+        }
+        cx.notify();
+    }
+
+    fn reload_compare_graph(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmp) = self.compare.as_mut() {
+            cmp.graph_state = GraphLayoutState::new();
+            cmp.graph_rows.clear();
+            cmp.loading_graph = false;
+        }
+        self.load_more_compare_graph(cx);
+    }
+
+    fn load_more_compare_graph(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo(cx) else { return };
+        let Some(cmp) = self.compare.as_mut() else {
+            return;
+        };
+        if cmp.loading_graph {
+            return;
+        }
+        let epoch = self.generation;
+        let skip = cmp.graph_rows.len();
+        let page_size = self.workbench.read(cx).config.git.log_page_size;
+        let path_filter = if cmp.picker_mode == ComparePickerMode::FileHistory || cmp.file_only_graph
+        {
+            Some(cmp.file_path.clone())
+        } else {
+            None
+        };
+        let mut gstate = cmp.graph_state.clone();
+        cmp.loading_graph = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg(
+                        "git.compare_graph_page",
+                        format!("skip={skip} file={:?}", path_filter),
+                    );
+                    if !repo.is_valid_repo() {
+                        return Ok::<_, anyhow::Error>((Vec::new(), gstate));
+                    }
+                    let filter = LogFilter {
+                        path: path_filter,
+                        ..Default::default()
+                    };
+                    let rows = repo.fetch_log_page(&filter, skip, page_size, &mut gstate)?;
+                    Ok((rows, gstate))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                if let Some(cmp) = this.compare.as_mut() {
+                    cmp.loading_graph = false;
+                    match res {
+                        Ok((rows, next_state)) => {
+                            let auto_select = cmp.graph_rows.is_empty()
+                                && cmp.picker_mode == ComparePickerMode::FileHistory
+                                && !rows.is_empty();
+                            let first_commit = if auto_select {
+                                Some((
+                                    rows[0].commit.oid.clone(),
+                                    format!(
+                                        "{} ({})",
+                                        rows[0].commit.short_oid, rows[0].commit.subject
+                                    ),
+                                ))
+                            } else {
+                                None
+                            };
+                            cmp.graph_rows.extend(rows);
+                            cmp.graph_state = next_state;
+                            if let Some((oid, lbl)) = first_commit {
+                                this.run_compare_against_rev(oid, lbl, true, cx);
+                            }
+                        }
+                        Err(err) => {
+                            this.banner = Some(format!("Compare graph error: {err}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Computes diff for the active Compare file:
+    /// - `commit_own_diff == false`: compares Working Tree file vs `rev` (`git diff <rev> -- <path>`)
+    /// - `commit_own_diff == true`: shows changes introduced by commit `rev` (`git show <rev> -- <path>`)
+    fn run_compare_against_rev(
+        &mut self,
+        rev: String,
+        label: String,
+        commit_own_diff: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repo(cx) else { return };
+        let Some(cmp) = self.compare.as_mut() else {
+            return;
+        };
+        let file_path = cmp.file_path.clone();
+        let epoch = self.generation;
+        cmp.selected_rev = Some(rev.clone());
+        cmp.selected_label = Some(label);
+        cmp.loading_diff = true;
+        cmp.diff = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("git.compare_diff", format!("{rev}:{file_path}"));
+                    if commit_own_diff {
+                        repo.diff_commit_file(&rev, &file_path)
+                    } else {
+                        repo.diff_working_file_against_rev(&rev, &file_path)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                if let Some(cmp) = this.compare.as_mut() {
+                    cmp.loading_diff = false;
+                    match res {
+                        Ok(diff) => cmp.diff = Some(diff),
+                        Err(err) => this.banner = Some(format!("Compare diff failed: {err}")),
                     }
                 }
                 cx.notify();
@@ -1719,7 +1985,7 @@ impl GitPanel {
             rgb(0x7aa2f7).into(),
         ];
 
-        h_flex()
+        let top_pane = h_flex()
             .flex_1()
             .size_full()
             .child(
@@ -2156,16 +2422,912 @@ impl GitPanel {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(format!("Changed Files ({})", det.changed_files.len())),
                                 )
-                                .children(det.changed_files.into_iter().map(|cf| {
-                                    h_flex()
-                                        .gap_1()
-                                        .text_xs()
-                                        .child(div().text_color(theme.info).child(cf.status))
-                                        .child(div().truncate().child(cf.path))
-                                }))
+                                .child(
+                                    div()
+                                        .id("commit-cf-scroll")
+                                        .flex_1()
+                                        .overflow_y_scroll()
+                                        .children(det.changed_files.into_iter().enumerate().map(
+                                            |(ci, cf)| {
+                                                let oid_diff = det.commit.oid.clone();
+                                                let path_diff = cf.path.clone();
+                                                let path_open = cf.path.clone();
+                                                let is_sel = self
+                                                    .selected_commit_file
+                                                    .as_deref()
+                                                    == Some(cf.path.as_str());
+                                                let list_active = theme.list_active;
+                                                h_flex()
+                                                    .id(("commit-cf-row", ci))
+                                                    .w_full()
+                                                    .px_1()
+                                                    .py(px(3.0))
+                                                    .gap_1()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .bg(if is_sel {
+                                                        list_active
+                                                    } else {
+                                                        transparent_black()
+                                                    })
+                                                    .hover(move |s| s.bg(list_active))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.load_commit_file_diff(
+                                                            oid_diff.clone(),
+                                                            path_diff.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .gap_1()
+                                                            .overflow_hidden()
+                                                            .text_xs()
+                                                            .child(
+                                                                div()
+                                                                    .text_color(theme.info)
+                                                                    .child(cf.status),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .child(cf.path),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new(("commit-cf-open", ci))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .cursor_pointer()
+                                                            .label("↗")
+                                                            .tooltip("Open file in Editor")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Some(root) = this
+                                                                        .workbench
+                                                                        .read(cx)
+                                                                        .primary_root()
+                                                                    {
+                                                                        let full =
+                                                                            root.join(&path_open);
+                                                                        this.workbench.update(
+                                                                            cx,
+                                                                            |wb, cx| {
+                                                                                wb.open_file(
+                                                                                    full, None, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                },
+                                                            )),
+                                                    )
+                                            },
+                                        )),
+                                )
                                 .into_any_element()
                         }
                     }),
+            )
+            .into_any_element();
+
+        let show_commit_diff = self.selected_commit_file.is_some();
+        if !show_commit_diff {
+            return top_pane;
+        }
+
+        let commit_short = self
+            .selected_commit
+            .as_ref()
+            .map(|d| d.commit.short_oid.clone())
+            .unwrap_or_default();
+        let file_label = self.selected_commit_file.clone().unwrap_or_default();
+        let diff_body = if self.loading_commit_file_diff {
+            div()
+                .p_3()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Loading commit diff…")
+                .into_any_element()
+        } else if let Some(ref diff) = self.commit_file_diff {
+            self.render_readonly_diff_body(diff, cx)
+        } else {
+            div()
+                .p_3()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("No diff available for this file.")
+                .into_any_element()
+        };
+
+        v_flex()
+            .flex_1()
+            .size_full()
+            .child(div().flex_1().w_full().overflow_hidden().child(top_pane))
+            .child(
+                v_flex()
+                    .h(px(280.0))
+                    .w_full()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .justify_between()
+                            .items_center()
+                            .bg(theme.tab_bar)
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(format!("Commit {commit_short} — {file_label}")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("cm-diff-mode")
+                                            .xsmall()
+                                            .outline()
+                                            .cursor_pointer()
+                                            .label(match self.diff_mode {
+                                                DiffViewMode::SideBySide => "Side-by-Side",
+                                                DiffViewMode::Unified => "Unified",
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.diff_mode = match this.diff_mode {
+                                                    DiffViewMode::SideBySide => {
+                                                        DiffViewMode::Unified
+                                                    }
+                                                    DiffViewMode::Unified => {
+                                                        DiffViewMode::SideBySide
+                                                    }
+                                                };
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cm-diff-close")
+                                            .xsmall()
+                                            .ghost()
+                                            .cursor_pointer()
+                                            .label("×")
+                                            .tooltip("Close diff preview")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.selected_commit_file = None;
+                                                this.commit_file_diff = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("commit-diff-body-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .child(diff_body),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Reusable read-only Side-by-Side / Unified Diff renderer used by Commit Details & Compare / Diff-with.
+    fn render_readonly_diff_body(&self, diff: &FileDiff, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        if diff.is_binary {
+            return div()
+                .p_3()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Binary file — content differs.")
+                .into_any_element();
+        }
+        if diff.hunks.is_empty() {
+            return div()
+                .p_3()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("No differences (files are identical).")
+                .into_any_element();
+        }
+
+        v_flex()
+            .w_full()
+            .font_family("Consolas")
+            .text_xs()
+            .children(diff.hunks.iter().map(|hunk| {
+                let hunk_body: AnyElement = match self.diff_mode {
+                    DiffViewMode::Unified => v_flex()
+                        .children(hunk.lines.iter().map(|line| {
+                            let (prefix, bg) = match line.kind {
+                                DiffLineKind::Added => ("+", theme.success.opacity(0.16)),
+                                DiffLineKind::Removed => ("-", theme.danger.opacity(0.16)),
+                                DiffLineKind::Context => (" ", transparent_black()),
+                            };
+                            h_flex()
+                                .px_2()
+                                .gap_2()
+                                .bg(bg)
+                                .child(
+                                    div()
+                                        .w(px(34.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(
+                                            line.old_line
+                                                .map(|n| n.to_string())
+                                                .unwrap_or_default(),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(34.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(
+                                            line.new_line
+                                                .map(|n| n.to_string())
+                                                .unwrap_or_default(),
+                                        ),
+                                )
+                                .child(div().child(format!("{prefix}{}", line.content)))
+                        }))
+                        .into_any_element(),
+                    DiffViewMode::SideBySide => {
+                        let aligned = collapse_unchanged_rows(align_hunk_side_by_side(hunk), 3);
+                        v_flex()
+                            .children(aligned.into_iter().map(|row| {
+                                if let AlignedRowKind::Collapsed { hidden_lines } = row.kind {
+                                    return div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .bg(theme.secondary)
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!(
+                                            "... {hidden_lines} unchanged lines collapsed ..."
+                                        ))
+                                        .into_any_element();
+                                }
+                                let left_bg = match row.kind {
+                                    AlignedRowKind::Removed | AlignedRowKind::Modified => {
+                                        theme.danger.opacity(0.15)
+                                    }
+                                    _ => transparent_black(),
+                                };
+                                let right_bg = match row.kind {
+                                    AlignedRowKind::Added | AlignedRowKind::Modified => {
+                                        theme.success.opacity(0.15)
+                                    }
+                                    _ => transparent_black(),
+                                };
+                                h_flex()
+                                    .w_full()
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .px_1()
+                                            .gap_1()
+                                            .bg(left_bg)
+                                            .border_r_1()
+                                            .border_color(theme.border)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w(px(32.0))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(
+                                                        row.left_line_no
+                                                            .map(|n| n.to_string())
+                                                            .unwrap_or_default(),
+                                                    ),
+                                            )
+                                            .children(row.left_spans.into_iter().map(|sp| {
+                                                div()
+                                                    .when(sp.emphasized, |d| {
+                                                        d.bg(theme.danger.opacity(0.35))
+                                                    })
+                                                    .child(sp.text)
+                                            })),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .px_1()
+                                            .gap_1()
+                                            .bg(right_bg)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w(px(32.0))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(
+                                                        row.right_line_no
+                                                            .map(|n| n.to_string())
+                                                            .unwrap_or_default(),
+                                                    ),
+                                            )
+                                            .children(row.right_spans.into_iter().map(|sp| {
+                                                div()
+                                                    .when(sp.emphasized, |d| {
+                                                        d.bg(theme.success.opacity(0.35))
+                                                    })
+                                                    .child(sp.text)
+                                            })),
+                                    )
+                                    .into_any_element()
+                            }))
+                            .into_any_element()
+                    }
+                };
+                v_flex()
+                    .mb_2()
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .bg(theme.secondary)
+                            .text_color(theme.info)
+                            .child(hunk.header.clone()),
+                    )
+                    .child(hunk_body)
+            }))
+            .into_any_element()
+    }
+
+    fn render_compare_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let Some(cmp) = self.compare.clone() else {
+            return div()
+                .flex_1()
+                .p_4()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Right-click a file in the Workspace tree and choose 'Git: Show File History' or 'Git: Diff with...' to compare against any revision, branch, or tag.")
+                .into_any_element();
+        };
+
+        let lane_colors = [
+            theme.primary,
+            theme.info,
+            theme.success,
+            theme.warning,
+            theme.danger,
+        ];
+        let is_history = cmp.picker_mode == ComparePickerMode::FileHistory;
+        let list_active = theme.list_active;
+        let muted_fg = theme.muted_foreground;
+        let primary = theme.primary;
+        let primary_bg = theme.primary.opacity(0.2);
+
+        let picker_body: AnyElement = match cmp.picker_mode {
+            ComparePickerMode::RevisionGraph | ComparePickerMode::FileHistory => v_flex()
+                .flex_1()
+                .size_full()
+                .child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_1()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .when(!is_history, |h| {
+                                    h.child(
+                                        Button::new("cmp-file-only")
+                                            .xsmall()
+                                            .outline()
+                                            .cursor_pointer()
+                                            .label(if cmp.file_only_graph {
+                                                "[File Only]"
+                                            } else {
+                                                "All Commits"
+                                            })
+                                            .tooltip("Toggle between full repo graph and commits touching this file")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(c) = this.compare.as_mut() {
+                                                    c.file_only_graph = !c.file_only_graph;
+                                                }
+                                                this.reload_compare_graph(cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("cmp-load-more")
+                                        .xsmall()
+                                        .outline()
+                                        .cursor_pointer()
+                                        .label(if cmp.loading_graph {
+                                            "Loading…"
+                                        } else {
+                                            "Load More"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.load_more_compare_graph(cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child(format!("{} commits", cmp.graph_rows.len())),
+                        ),
+                )
+                .child(
+                    uniform_list(
+                        "compare-graph-list",
+                        cmp.graph_rows.len(),
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            let Some(c) = this.compare.as_ref() else {
+                                return Vec::new();
+                            };
+                            let sel_rev = c.selected_rev.clone();
+                            let history_mode = c.picker_mode == ComparePickerMode::FileHistory;
+                            range
+                                .map(|ri| {
+                                    let row = &c.graph_rows[ri];
+                                    let oid = row.commit.oid.clone();
+                                    let oid_wt = row.commit.oid.clone();
+                                    let label = format!(
+                                        "{} ({})",
+                                        row.commit.short_oid, row.commit.subject
+                                    );
+                                    let label_wt = format!(
+                                        "WT vs {}",
+                                        row.commit.short_oid
+                                    );
+                                    let is_sel = sel_rev.as_deref() == Some(oid.as_str());
+                                    let lane = row.lane;
+                                    let color = lane_colors[row.color_idx % lane_colors.len()];
+                                    let edges = row.edges.clone();
+                                    let lane_width =
+                                        ((row.lane_count.max(1) + 1) * 14).min(110) as f32;
+
+                                    h_flex()
+                                        .id(("cmp-graph-row", ri))
+                                        .w_full()
+                                        .h(px(24.0))
+                                        .px_2()
+                                        .gap_1()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .bg(if is_sel {
+                                            list_active
+                                        } else {
+                                            transparent_black()
+                                        })
+                                        .hover(move |s| s.bg(list_active))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_compare_against_rev(
+                                                oid.clone(),
+                                                label.clone(),
+                                                history_mode,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            canvas(
+                                                |_, _, _| (),
+                                                move |bounds, _, window, _| {
+                                                    let mid_y = bounds.origin.y
+                                                        + bounds.size.height * 0.5;
+                                                    for edge in &edges {
+                                                        let ec = lane_colors
+                                                            [edge.color_idx % lane_colors.len()];
+                                                        let x1 = bounds.origin.x
+                                                            + px((edge.from_lane * 14 + 7) as f32);
+                                                        if edge.from_lane == edge.to_lane {
+                                                            window.paint_quad(fill(
+                                                                Bounds::new(
+                                                                    point(
+                                                                        x1 - px(0.9),
+                                                                        bounds.origin.y,
+                                                                    ),
+                                                                    size(
+                                                                        px(1.8),
+                                                                        bounds.size.height,
+                                                                    ),
+                                                                ),
+                                                                ec,
+                                                            ));
+                                                        } else {
+                                                            let x2 = bounds.origin.x
+                                                                + px((edge.to_lane * 14 + 7)
+                                                                    as f32);
+                                                            let mut builder =
+                                                                PathBuilder::stroke(px(1.6));
+                                                            builder.move_to(point(
+                                                                x1,
+                                                                bounds.origin.y,
+                                                            ));
+                                                            builder.line_to(point(
+                                                                x2,
+                                                                bounds.origin.y
+                                                                    + bounds.size.height,
+                                                            ));
+                                                            if let Ok(path) = builder.build() {
+                                                                window.paint_path(path, ec);
+                                                            }
+                                                        }
+                                                    }
+                                                    let cx_pt = bounds.origin.x
+                                                        + px((lane * 14 + 7) as f32);
+                                                    window.paint_quad(
+                                                        fill(
+                                                            Bounds::new(
+                                                                point(
+                                                                    cx_pt - px(3.5),
+                                                                    mid_y - px(3.5),
+                                                                ),
+                                                                size(px(7.0), px(7.0)),
+                                                            ),
+                                                            color,
+                                                        )
+                                                        .corner_radii(px(3.5)),
+                                                    );
+                                                },
+                                            )
+                                            .w(px(lane_width))
+                                            .h(px(24.0)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .child(row.commit.short_oid.clone()),
+                                        )
+                                        .children(row.commit.refs.iter().take(1).map(|r| {
+                                            div()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(primary_bg)
+                                                .text_xs()
+                                                .text_color(primary)
+                                                .child(r.clone())
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .truncate()
+                                                .child(row.commit.subject.clone()),
+                                        )
+                                        .when(history_mode, |h| {
+                                            h.child(
+                                                Button::new(("cmp-vs-wt", ri))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .cursor_pointer()
+                                                    .label("vs WT")
+                                                    .tooltip("Diff Working Tree against this revision")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.run_compare_against_rev(
+                                                            oid_wt.clone(),
+                                                            label_wt.clone(),
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                        })
+                                        .into_any_element()
+                                })
+                                .collect()
+                        }),
+                    )
+                    .flex_1()
+                    .size_full(),
+                )
+                .into_any_element(),
+            ComparePickerMode::Branches => div()
+                .id("cmp-branches-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .p_1()
+                .children(self.branches.iter().enumerate().map(|(bi, b)| {
+                    let bname = b.name.clone();
+                    let label = format!("branch:{bname}");
+                    let is_sel = cmp.selected_rev.as_deref() == Some(bname.as_str());
+                    h_flex()
+                        .id(("cmp-br", bi))
+                        .px_2()
+                        .py_1()
+                        .justify_between()
+                        .items_center()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(if is_sel {
+                            list_active
+                        } else {
+                            transparent_black()
+                        })
+                        .hover(move |s| s.bg(list_active))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.run_compare_against_rev(bname.clone(), label.clone(), false, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if b.is_current {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .child(if b.is_current {
+                                    format!("● {}", b.name)
+                                } else {
+                                    b.name.clone()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child(if b.is_remote { "remote" } else { "local" }),
+                        )
+                }))
+                .into_any_element(),
+            ComparePickerMode::Tags => div()
+                .id("cmp-tags-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .p_1()
+                .when(self.tags.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .p_2()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child("No tags found in this repository."),
+                    )
+                })
+                .children(self.tags.iter().enumerate().map(|(ti, tag)| {
+                    let tname = tag.clone();
+                    let label = format!("tag:{tname}");
+                    let is_sel = cmp.selected_rev.as_deref() == Some(tname.as_str());
+                    h_flex()
+                        .id(("cmp-tag", ti))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(if is_sel {
+                            list_active
+                        } else {
+                            transparent_black()
+                        })
+                        .hover(move |s| s.bg(list_active))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.run_compare_against_rev(tname.clone(), label.clone(), false, cx);
+                        }))
+                        .child(div().text_xs().child(tag.clone()))
+                }))
+                .into_any_element(),
+        };
+
+        let right_diff_body = if cmp.loading_diff {
+            div()
+                .p_4()
+                .text_xs()
+                .text_color(muted_fg)
+                .child("Computing diff…")
+                .into_any_element()
+        } else if let Some(ref diff) = cmp.diff {
+            self.render_readonly_diff_body(diff, cx)
+        } else {
+            div()
+                .p_4()
+                .text_xs()
+                .text_color(muted_fg)
+                .child("Select a revision from the Commit Graph, a Branch, or a Tag on the left to inspect the diff.")
+                .into_any_element()
+        };
+
+        let file_for_open = cmp.file_path.clone();
+        let rev_label = cmp
+            .selected_label
+            .clone()
+            .unwrap_or_else(|| "Select Revision".into());
+
+        h_flex()
+            .flex_1()
+            .size_full()
+            .child(
+                v_flex()
+                    .w(px(450.0))
+                    .h_full()
+                    .border_r_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .child(
+                        v_flex()
+                            .p_2()
+                            .gap_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(format!("File: {}", cmp.file_path)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .child(
+                                        Button::new("cmp-mode-graph")
+                                            .xsmall()
+                                            .cursor_pointer()
+                                            .label(
+                                                if cmp.picker_mode
+                                                    == ComparePickerMode::RevisionGraph
+                                                {
+                                                    "[Revision Graph]"
+                                                } else {
+                                                    "Revision Graph"
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let need_reload = this
+                                                    .compare
+                                                    .as_ref()
+                                                    .map(|c| {
+                                                        c.picker_mode
+                                                            != ComparePickerMode::RevisionGraph
+                                                            || c.graph_rows.is_empty()
+                                                    })
+                                                    .unwrap_or(false);
+                                                if let Some(c) = this.compare.as_mut() {
+                                                    c.picker_mode =
+                                                        ComparePickerMode::RevisionGraph;
+                                                }
+                                                if need_reload {
+                                                    this.reload_compare_graph(cx);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cmp-mode-br")
+                                            .xsmall()
+                                            .cursor_pointer()
+                                            .label(if cmp.picker_mode == ComparePickerMode::Branches {
+                                                format!("[Branches ({})]", self.branches.len())
+                                            } else {
+                                                format!("Branches ({})", self.branches.len())
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(c) = this.compare.as_mut() {
+                                                    c.picker_mode = ComparePickerMode::Branches;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cmp-mode-tag")
+                                            .xsmall()
+                                            .cursor_pointer()
+                                            .label(if cmp.picker_mode == ComparePickerMode::Tags {
+                                                format!("[Tags ({})]", self.tags.len())
+                                            } else {
+                                                format!("Tags ({})", self.tags.len())
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(c) = this.compare.as_mut() {
+                                                    c.picker_mode = ComparePickerMode::Tags;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cmp-mode-hist")
+                                            .xsmall()
+                                            .cursor_pointer()
+                                            .label(
+                                                if cmp.picker_mode == ComparePickerMode::FileHistory
+                                                {
+                                                    "[File History]"
+                                                } else {
+                                                    "File History"
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(c) = this.compare.as_mut() {
+                                                    c.picker_mode = ComparePickerMode::FileHistory;
+                                                    c.file_only_graph = true;
+                                                }
+                                                this.reload_compare_graph(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(picker_body),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .h_full()
+                    .bg(theme.background)
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .justify_between()
+                            .items_center()
+                            .bg(theme.tab_bar)
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(format!("{} — {}", cmp.file_path, rev_label)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("cmp-diff-mode")
+                                            .xsmall()
+                                            .outline()
+                                            .cursor_pointer()
+                                            .label(match self.diff_mode {
+                                                DiffViewMode::SideBySide => "Side-by-Side",
+                                                DiffViewMode::Unified => "Unified",
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.diff_mode = match this.diff_mode {
+                                                    DiffViewMode::SideBySide => {
+                                                        DiffViewMode::Unified
+                                                    }
+                                                    DiffViewMode::Unified => {
+                                                        DiffViewMode::SideBySide
+                                                    }
+                                                };
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cmp-open-file")
+                                            .xsmall()
+                                            .ghost()
+                                            .cursor_pointer()
+                                            .label("Open File")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(root) =
+                                                    this.workbench.read(cx).primary_root()
+                                                {
+                                                    let full = root.join(&file_for_open);
+                                                    this.workbench.update(cx, |wb, cx| {
+                                                        wb.open_file(full, None, cx);
+                                                    });
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("cmp-diff-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .child(right_diff_body),
+                    ),
             )
             .into_any_element()
     }
@@ -2988,6 +4150,22 @@ impl Render for GitPanel {
                                         cx.notify();
                                     })),
                             )
+                            .when(self.compare.is_some(), |h| {
+                                h.child(
+                                    Button::new("git-tab-cmp")
+                                        .xsmall()
+                                        .cursor_pointer()
+                                        .label(if self.sub_tab == GitSubTab::Compare {
+                                            "[Compare / History]"
+                                        } else {
+                                            "Compare / History"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sub_tab = GitSubTab::Compare;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("git-tab-rev")
                                     .xsmall()
@@ -3187,6 +4365,7 @@ impl Render for GitPanel {
             .child(match self.sub_tab {
                 GitSubTab::Changes => self.render_changes_tab(cx),
                 GitSubTab::LogGraph => self.render_log_graph_tab(cx),
+                GitSubTab::Compare => self.render_compare_tab(cx),
                 GitSubTab::Review => self.render_review_tab(cx),
                 GitSubTab::Conflicts => self.render_conflicts_tab(cx),
                 GitSubTab::InteractiveRebase => self.render_rebase_tab(cx),

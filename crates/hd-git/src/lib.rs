@@ -124,5 +124,20 @@ mod integration_tests {
         assert_eq!(page2.len(), 1);
         assert_eq!(page1[0].commit.subject, "Stage only line1");
         assert_eq!(page2[0].commit.subject, "Initial commit");
+
+        // Verify commit file diff (including root commit) and diff_working_file_against_rev
+        let root_oid = &page2[0].commit.oid;
+        let root_diff = repo.diff_commit_file(root_oid, "lib.rs").unwrap();
+        assert!(!root_diff.hunks.is_empty());
+
+        repo.run_checked(&["tag", "v0.1.0"]).unwrap();
+        let vs_tag = repo
+            .diff_working_file_against_rev("v0.1.0", "lib.rs")
+            .unwrap();
+        assert!(!vs_tag.hunks.is_empty());
+        let vs_root = repo
+            .diff_working_file_against_rev(root_oid, "lib.rs")
+            .unwrap();
+        assert!(!vs_root.hunks.is_empty());
     }
 }

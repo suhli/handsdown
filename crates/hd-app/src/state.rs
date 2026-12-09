@@ -16,6 +16,14 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone)]
 pub struct DraggedTreePath(pub PathBuf);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitDiffTargetKind {
+    Head,
+    RevisionGraph,
+    Branch,
+    Tag,
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkbenchEvent {
     OpenFile {
@@ -28,6 +36,13 @@ pub enum WorkbenchEvent {
         env: WorkspaceEnv,
     },
     OpenGitForWorkspace,
+    OpenGitFileHistory {
+        rel_path: String,
+    },
+    OpenGitDiffWith {
+        rel_path: String,
+        target: GitDiffTargetKind,
+    },
     RunCommandInTerminal {
         command: String,
         new_tab: bool,
@@ -450,6 +465,27 @@ impl WorkbenchModel {
     pub fn open_git_for_workspace(&mut self, workspace_id: uuid::Uuid, cx: &mut Context<Self>) {
         self.switch_workspace(workspace_id, cx);
         cx.emit(WorkbenchEvent::OpenGitForWorkspace);
+    }
+
+    pub fn open_git_file_history(
+        &mut self,
+        workspace_id: uuid::Uuid,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_workspace(workspace_id, cx);
+        cx.emit(WorkbenchEvent::OpenGitFileHistory { rel_path });
+    }
+
+    pub fn open_git_diff_with(
+        &mut self,
+        workspace_id: uuid::Uuid,
+        rel_path: String,
+        target: GitDiffTargetKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_workspace(workspace_id, cx);
+        cx.emit(WorkbenchEvent::OpenGitDiffWith { rel_path, target });
     }
 
     pub fn create_workspace_group(

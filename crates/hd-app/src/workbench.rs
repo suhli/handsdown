@@ -110,6 +110,19 @@ impl WorkbenchView {
                 this.git.update(cx, |g, cx| g.refresh_all(cx));
                 cx.notify();
             }
+            WorkbenchEvent::OpenGitFileHistory { rel_path } => {
+                this.active_main = MainViewTab::Git;
+                let rp = rel_path.clone();
+                this.git.update(cx, |g, cx| g.open_file_history_compare(rp, cx));
+                cx.notify();
+            }
+            WorkbenchEvent::OpenGitDiffWith { rel_path, target } => {
+                this.active_main = MainViewTab::Git;
+                let rp = rel_path.clone();
+                let tgt = *target;
+                this.git.update(cx, |g, cx| g.open_diff_with_picker(rp, tgt, cx));
+                cx.notify();
+            }
             _ => {}
         }));
         subs.push(cx.subscribe_in(&overlay_input, window, |this, input, ev, _, cx| {
