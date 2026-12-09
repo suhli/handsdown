@@ -21,5 +21,5 @@ pub use path_conv::{
 pub use workspace::{
     EditorTabState, GitPanelState, QuickCommand, WorkspaceEnv, WorkspaceGroup, WorkspaceKind,
     WorkspaceRegistry, WorkspaceState, WorkspaceTreeItem, is_generic_workspace_name,
-    is_legacy_terminal_name,
+    is_legacy_terminal_name, normalize_path_for_match, strip_win_extended_prefix,
 };

@@ -2960,6 +2960,7 @@ impl Render for GitPanel {
                             .child(
                                 Button::new("git-tab-chg")
                                     .xsmall()
+                                    .cursor_pointer()
                                     .label(if self.sub_tab == GitSubTab::Changes {
                                         "[Changes]"
                                     } else {
@@ -2973,6 +2974,7 @@ impl Render for GitPanel {
                             .child(
                                 Button::new("git-tab-log")
                                     .xsmall()
+                                    .cursor_pointer()
                                     .label(if self.sub_tab == GitSubTab::LogGraph {
                                         "[Log / Graph]"
                                     } else {
@@ -2989,6 +2991,7 @@ impl Render for GitPanel {
                             .child(
                                 Button::new("git-tab-rev")
                                     .xsmall()
+                                    .cursor_pointer()
                                     .label(if self.sub_tab == GitSubTab::Review {
                                         "[Agent Review]"
                                     } else {
@@ -3002,6 +3005,7 @@ impl Render for GitPanel {
                             .child(
                                 Button::new("git-tab-cf")
                                     .xsmall()
+                                    .cursor_pointer()
                                     .label(if self.sub_tab == GitSubTab::Conflicts {
                                         format!("[Conflicts ({conflict_count})]")
                                     } else {
@@ -3015,6 +3019,7 @@ impl Render for GitPanel {
                             .child(
                                 Button::new("git-tab-rb")
                                     .xsmall()
+                                    .cursor_pointer()
                                     .label(if self.sub_tab == GitSubTab::InteractiveRebase {
                                         "[Rebase]"
                                     } else {
@@ -3031,6 +3036,7 @@ impl Render for GitPanel {
                             .child(
                                 Button::new("git-tab-tools")
                                     .xsmall()
+                                    .cursor_pointer()
                                     .label(if self.sub_tab == GitSubTab::Tools {
                                         "[Stash/Shelf/WT]"
                                     } else {
@@ -3059,6 +3065,7 @@ impl Render for GitPanel {
                                 Button::new("git-fetch")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Fetch")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_git_action(
@@ -3075,6 +3082,7 @@ impl Render for GitPanel {
                                 Button::new("git-pull")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Pull")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_git_action(
@@ -3091,6 +3099,7 @@ impl Render for GitPanel {
                                 Button::new("git-push")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Push")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_git_action(
@@ -3107,6 +3116,7 @@ impl Render for GitPanel {
                                 Button::new("git-refresh")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("↻")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_all(cx);

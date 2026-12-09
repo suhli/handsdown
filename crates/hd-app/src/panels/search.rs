@@ -544,6 +544,7 @@ impl Render for SearchPanel {
                                 Button::new("srch-go")
                                     .xsmall()
                                     .primary()
+                                    .cursor_pointer()
                                     .label(if self.searching { "Stop" } else { "Find" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if this.searching {
@@ -605,6 +606,7 @@ impl Render for SearchPanel {
                             .child(
                                 Button::new("srch-case")
                                     .xsmall()
+                                    .cursor_pointer()
                                     .label(if self.case_sensitive { "[Aa]" } else { "Aa" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.case_sensitive = !this.case_sensitive;
@@ -614,6 +616,7 @@ impl Render for SearchPanel {
                             .child(
                                 Button::new("srch-word")
                                     .xsmall()
+                                    .cursor_pointer()
                                     .label(if self.whole_word { "[\\b]" } else { "\\b" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.whole_word = !this.whole_word;
@@ -623,6 +626,7 @@ impl Render for SearchPanel {
                             .child(
                                 Button::new("srch-regex")
                                     .xsmall()
+                                    .cursor_pointer()
                                     .label(if self.is_regex { "[.*]" } else { ".*" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.is_regex = !this.is_regex;
@@ -633,6 +637,7 @@ impl Render for SearchPanel {
                                 Button::new("srch-repl-toggle")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Replace")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_replace = !this.show_replace;
@@ -655,6 +660,7 @@ impl Render for SearchPanel {
                                     Button::new("srch-repl-prev")
                                         .xsmall()
                                         .outline()
+                                        .cursor_pointer()
                                         .label("Preview")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.run_replace_preview(cx);
@@ -664,6 +670,7 @@ impl Render for SearchPanel {
                                     Button::new("srch-repl-all")
                                         .xsmall()
                                         .danger()
+                                        .cursor_pointer()
                                         .label("Apply")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.run_replace_apply(cx);

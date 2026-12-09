@@ -120,6 +120,7 @@ impl Render for SettingsPanel {
                                     .child(
                                         Button::new("set-th-dark")
                                             .xsmall()
+                                            .cursor_pointer()
                                             .label(if cfg.appearance.theme == ThemePreference::Dark { "[Dark]" } else { "Dark" })
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.set_theme(ThemePreference::Dark, w, cx);
@@ -128,6 +129,7 @@ impl Render for SettingsPanel {
                                     .child(
                                         Button::new("set-th-light")
                                             .xsmall()
+                                            .cursor_pointer()
                                             .label(if cfg.appearance.theme == ThemePreference::Light { "[Light]" } else { "Light" })
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.set_theme(ThemePreference::Light, w, cx);
@@ -136,6 +138,7 @@ impl Render for SettingsPanel {
                                     .child(
                                         Button::new("set-th-sys")
                                             .xsmall()
+                                            .cursor_pointer()
                                             .label(if cfg.appearance.theme == ThemePreference::System { "[System]" } else { "System" })
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.set_theme(ThemePreference::System, w, cx);
@@ -160,6 +163,7 @@ impl Render for SettingsPanel {
                                         Button::new("set-ws-sep")
                                             .xsmall()
                                             .outline()
+                                            .cursor_pointer()
                                             .label(format!(
                                                 "Separate Workspaces by Type (Dir/Term): {}",
                                                 if cfg.workspace.separate_by_type { "ON" } else { "OFF" }
@@ -177,6 +181,7 @@ impl Render for SettingsPanel {
                                         Button::new("set-wrap")
                                             .xsmall()
                                             .outline()
+                                            .cursor_pointer()
                                             .label(format!("Word Wrap: {}", if cfg.editor.word_wrap { "ON" } else { "OFF" }))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.workbench.update(cx, |wb, cx| {
@@ -189,6 +194,7 @@ impl Render for SettingsPanel {
                                         Button::new("set-diff")
                                             .xsmall()
                                             .outline()
+                                            .cursor_pointer()
                                             .label(format!("Default Diff: {:?}", cfg.git.default_diff_mode))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.workbench.update(cx, |wb, cx| {
@@ -204,6 +210,7 @@ impl Render for SettingsPanel {
                                         Button::new("set-persist-term")
                                             .xsmall()
                                             .outline()
+                                            .cursor_pointer()
                                             .label(format!("Persist Terminal History: {}", if cfg.terminal.persist_history { "ON" } else { "OFF" }))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.workbench.update(cx, |wb, cx| {
@@ -216,6 +223,7 @@ impl Render for SettingsPanel {
                                         Button::new("set-clear-saved-hist")
                                             .xsmall()
                                             .danger()
+                                            .cursor_pointer()
                                             .label("Clear All Saved Terminal History")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let _ = hd_terminal::clear_all_snapshots(&hd_terminal::snapshot_dir());
@@ -228,6 +236,7 @@ impl Render for SettingsPanel {
                                         Button::new("set-diag")
                                             .xsmall()
                                             .outline()
+                                            .cursor_pointer()
                                             .label(format!("Diagnostics Bar: {}", if cfg.performance.show_diagnostics { "ON" } else { "OFF" }))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.workbench.update(cx, |wb, cx| {
@@ -272,6 +281,7 @@ impl Render for SettingsPanel {
                                         Button::new("set-open-log")
                                             .xsmall()
                                             .outline()
+                                            .cursor_pointer()
                                             .label("Open Log")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.workbench.update(cx, |wb, cx| {
@@ -283,6 +293,7 @@ impl Render for SettingsPanel {
                                         Button::new("set-copy-log")
                                             .xsmall()
                                             .ghost()
+                                            .cursor_pointer()
                                             .label("Copy Path")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(

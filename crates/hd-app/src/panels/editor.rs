@@ -37,6 +37,7 @@ pub enum TabBody {
 pub struct OpenTab {
     pub path: PathBuf,
     pub title: String,
+    pub is_untitled: bool,
     pub body: TabBody,
 }
 
@@ -45,6 +46,8 @@ pub struct EditorPanel {
     focus_handle: FocusHandle,
     tabs: Vec<OpenTab>,
     active_index: Option<usize>,
+    closed_history: Vec<PathBuf>,
+    untitled_seq: usize,
     goto_input: Entity<InputState>,
     show_goto_bar: bool,
     show_outline: bool,
@@ -131,6 +134,8 @@ impl EditorPanel {
             focus_handle,
             tabs: Vec::new(),
             active_index: None,
+            closed_history: Vec::new(),
+            untitled_seq: 0,
             goto_input,
             show_goto_bar: false,
             show_outline: false,
@@ -220,6 +225,7 @@ impl EditorPanel {
                     self.tabs.push(OpenTab {
                         path,
                         title,
+                        is_untitled: false,
                         body: TabBody::LargeFile {
                             reader,
                             start_line: start,
@@ -247,6 +253,7 @@ impl EditorPanel {
                     self.tabs.push(OpenTab {
                         path,
                         title,
+                        is_untitled: false,
                         body: TabBody::Binary {
                             size_bytes: doc.fingerprint.len,
                         },
@@ -284,6 +291,7 @@ impl EditorPanel {
                     self.tabs.push(OpenTab {
                         path,
                         title,
+                        is_untitled: false,
                         body: TabBody::Code {
                             editor,
                             meta: doc.meta,
@@ -309,11 +317,137 @@ impl EditorPanel {
         }
     }
 
+    /// Opens a fresh untitled scratch buffer (`Ctrl+N` / `Ctrl+T` in Editor).
+    pub fn new_untitled_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.untitled_seq += 1;
+        let title = format!("Untitled-{}", self.untitled_seq);
+        let virtual_path = PathBuf::from(format!("untitled://{title}"));
+        let cfg = self.workbench.read(cx).config.editor.clone();
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("plaintext")
+                .line_number(cfg.show_line_numbers)
+                .folding(true)
+                .soft_wrap(cfg.word_wrap)
+                .searchable(true)
+        });
+        let tab_path = virtual_path.clone();
+        let sub = cx.subscribe(&editor, move |this, _, ev, cx| {
+            if matches!(ev, InputEvent::Change) {
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == tab_path) {
+                    if let TabBody::Code { dirty, .. } = &mut tab.body {
+                        *dirty = true;
+                    }
+                }
+                cx.notify();
+            }
+        });
+        self._subscriptions.push(sub);
+
+        let focus = editor.read(cx).focus_handle(cx);
+        self.tabs.push(OpenTab {
+            path: virtual_path,
+            title,
+            is_untitled: true,
+            body: TabBody::Code {
+                editor,
+                meta: DecodedTextMeta {
+                    encoding_name: "UTF-8",
+                    had_bom: false,
+                    line_ending: hd_fs::LineEnding::Lf,
+                    is_binary: false,
+                },
+                language: "plaintext".into(),
+                fingerprint: FileFingerprint {
+                    len: 0,
+                    modified_nanos: 0,
+                    content_hash: 0,
+                },
+                dirty: false,
+                external_conflict: false,
+            },
+        });
+        self.active_index = Some(self.tabs.len() - 1);
+        self.status_notice = None;
+        self.sync_open_count(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.active_index {
+            self.close_tab(ix, cx);
+        }
+    }
+
+    pub fn reopen_last_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.closed_history.pop() {
+            if path.exists() {
+                self.open_path(path, None, window, cx);
+            }
+        }
+    }
+
+    pub fn cycle_tab(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let len = self.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let cur = self.active_index.unwrap_or(0);
+        let next = if forward {
+            (cur + 1) % len
+        } else {
+            (cur + len - 1) % len
+        };
+        self.active_index = Some(next);
+        self.sync_open_count(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_goto_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_goto_bar = !self.show_goto_bar;
+        if self.show_goto_bar {
+            let handle = self.goto_input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
     pub fn save_active(&mut self, force_overwrite: bool, cx: &mut Context<Self>) {
         let Some(ix) = self.active_index else { return };
         let Some(tab) = self.tabs.get_mut(ix) else {
             return;
         };
+        if tab.is_untitled {
+            let suggested_dir = self
+                .workbench
+                .read(cx)
+                .primary_root()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let suggested_name = format!("{}.txt", tab.title);
+            let rx = cx.prompt_for_new_path(&suggested_dir, Some(&suggested_name));
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(Some(chosen_path))) = rx.await {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(t) = this.tabs.get_mut(ix) {
+                            t.path = chosen_path.clone();
+                            t.title = chosen_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("Untitled")
+                                .to_string();
+                            t.is_untitled = false;
+                            if let TabBody::Code { language, .. } = &mut t.body {
+                                *language = detect_language_from_path(&chosen_path).to_string();
+                            }
+                        }
+                        this.save_active(true, cx);
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
         let path = tab.path.clone();
         if let TabBody::Code {
             editor,
@@ -601,7 +735,13 @@ impl EditorPanel {
         if ix >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(ix);
+        let removed = self.tabs.remove(ix);
+        if !removed.is_untitled {
+            self.closed_history.push(removed.path);
+            if self.closed_history.len() > 20 {
+                self.closed_history.remove(0);
+            }
+        }
         if self.tabs.is_empty() {
             self.active_index = None;
         } else if let Some(active) = self.active_index {
@@ -620,6 +760,7 @@ impl EditorPanel {
         let active_path = self
             .active_index
             .and_then(|ix| self.tabs.get(ix))
+            .filter(|t| !t.is_untitled)
             .map(|t| t.path.clone());
         self.workbench.update(cx, |wb, cx| {
             wb.open_editors_count = count;
@@ -707,6 +848,7 @@ impl Render for EditorPanel {
                                         Button::new(("ed-tab-close", ix))
                                             .xsmall()
                                             .ghost()
+                                            .cursor_pointer()
                                             .label("×")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.close_tab(ix, cx);
@@ -723,6 +865,7 @@ impl Render for EditorPanel {
                                 Button::new("ed-save")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Save")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_active(false, cx);
@@ -732,6 +875,7 @@ impl Render for EditorPanel {
                                 Button::new("ed-fmt")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Fmt")
                                     .tooltip("Format Document via configured external formatter")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -742,16 +886,17 @@ impl Render for EditorPanel {
                                 Button::new("ed-goto")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label(":Line")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_goto_bar = !this.show_goto_bar;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_goto_bar(window, cx);
                                     })),
                             )
                             .child(
                                 Button::new("ed-outline")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label(if self.show_outline { "[Outline]" } else { "Outline" })
                                     .tooltip("On-demand Symbol Outline for current file")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -766,6 +911,7 @@ impl Render for EditorPanel {
                                 Button::new("ed-copy-ref")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Copy Ref")
                                     .tooltip("Copy path:line:col")
                                     .on_click(cx.listener(|this, _, _, cx| {

@@ -31,7 +31,7 @@ HandsDown is a lightweight, high-performance, native cross-platform developer wo
 ## Build & Run
 
 ```powershell
-# Run all 32 workspace unit and integration tests
+# Run all 33 workspace unit and integration tests
 cargo test --workspace
 
 # Run in debug mode (optionally pass a workspace folder)
@@ -44,7 +44,7 @@ cargo build --release -p hd-app
 
 ## Verification Status
 
-- `cargo test --workspace`: **32 passed, 0 failed** (`hd-core` 15, `hd-fs` 6, `hd-git` 5, `hd-search` 2, `hd-terminal` 4)
+- `cargo test --workspace`: **33 passed, 0 failed** (`hd-core` 16, `hd-fs` 6, `hd-git` 5, `hd-search` 2, `hd-terminal` 4)
 - Live Windows ConPTY spawn/echo/resize test: **passed**
 - Live Windows WSL2 (`Ubuntu-22.04`) `uname` + `wslpath` integration test: **passed**
 - Release binary (`target/release/handsdown.exe`, `76.45 MB`): **compiled, linked with precompiled DirectX HLSL shaders, and benchmarked** (`505 ms` cold window ready, `78.27 MB` idle working set, `~0%` idle CPU)

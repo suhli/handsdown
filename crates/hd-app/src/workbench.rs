@@ -981,6 +981,44 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &FormatDocument, window, cx| {
                 this.editor.update(cx, |e, cx| e.format_active(window, cx));
             }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if this.terminal_open && this.terminal.read(cx).is_focused(window) {
+                    this.terminal.update(cx, |t, cx| t.close_active_tab(cx));
+                } else {
+                    this.editor.update(cx, |e, cx| e.close_active_tab(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                if this.terminal_open && this.terminal.read(cx).is_focused(window) {
+                    this.terminal.update(cx, |t, cx| t.spawn_new_tab(None, cx));
+                } else {
+                    this.active_main = MainViewTab::Editor;
+                    this.editor.update(cx, |e, cx| e.new_untitled_tab(window, cx));
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewFile, window, cx| {
+                this.active_main = MainViewTab::Editor;
+                this.editor.update(cx, |e, cx| e.new_untitled_tab(window, cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
+                this.active_main = MainViewTab::Editor;
+                this.editor
+                    .update(cx, |e, cx| e.reopen_last_closed_tab(window, cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                this.editor.update(cx, |e, cx| e.cycle_tab(true, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+                this.editor.update(cx, |e, cx| e.cycle_tab(false, cx));
+            }))
+            .on_action(cx.listener(|this, _: &GoToLine, window, cx| {
+                this.active_main = MainViewTab::Editor;
+                this.editor.update(cx, |e, cx| e.toggle_goto_bar(window, cx));
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ClearTerminalBuffer, _, cx| {
                 this.terminal.update(cx, |t, cx| t.clear_active_buffer(cx));
             }))
@@ -1025,24 +1063,25 @@ impl Render for WorkbenchView {
                 let act_wrap = |active: bool, btn: Button| {
                     h_flex()
                         .w_full()
+                        .h(px(34.0))
                         .justify_center()
                         .items_center()
                         .relative()
-                        .py(px(2.0))
+                        .cursor_pointer()
                         .bg(if active { active_bg } else { transparent_black() })
                         .when(active, |h| {
                             h.child(
                                 div()
                                     .absolute()
                                     .left_0()
-                                    .top(px(4.0))
-                                    .bottom(px(4.0))
+                                    .top(px(5.0))
+                                    .bottom(px(5.0))
                                     .w(px(2.5))
                                     .rounded_r_sm()
                                     .bg(accent),
                             )
                         })
-                        .child(btn)
+                        .child(btn.cursor_pointer())
                 };
 
                 let main_view: AnyElement = match self.active_main {
@@ -1102,7 +1141,7 @@ impl Render for WorkbenchView {
                             .child(
                                 v_flex()
                                     .w_full()
-                                    .gap_1()
+                                    .gap(px(2.0))
                                     .items_center()
                                     .child(act_wrap(
                                         ws_active,
@@ -1134,8 +1173,8 @@ impl Render for WorkbenchView {
                                     ))
                                     .child(
                                         div()
-                                            .my_1()
-                                            .w(px(22.0))
+                                            .my(px(4.0))
+                                            .w(px(20.0))
                                             .h(px(1.0))
                                             .bg(theme.border),
                                     )
@@ -1172,23 +1211,12 @@ impl Render for WorkbenchView {
                                                 this.terminal_open = !this.terminal_open;
                                                 cx.notify();
                                             })),
-                                    ))
-                                    .child(act_wrap(
-                                        false,
-                                        Button::new("act-qo")
-                                            .small()
-                                            .ghost()
-                                            .icon(IconName::FileSearch)
-                                            .tooltip("Quick Open (Ctrl+P)")
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.open_overlay(ActiveOverlay::QuickOpen, w, cx);
-                                            })),
                                     )),
                             )
                             .child(
                                 v_flex()
                                     .w_full()
-                                    .gap_1()
+                                    .gap(px(2.0))
                                     .items_center()
                                     .child(act_wrap(
                                         false,
@@ -1259,6 +1287,7 @@ impl Render for WorkbenchView {
                                 Button::new("sb-ws")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label(format!("{ws_name} [{env_badge}]"))
                                     .on_click(cx.listener(|this, _, w, cx| {
                                         this.open_overlay(ActiveOverlay::WorkspaceSwitcher, w, cx);
@@ -1268,6 +1297,7 @@ impl Render for WorkbenchView {
                                 Button::new("sb-git")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label(format!("⎇ {branch_badge}"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.select_main(MainViewTab::Git, cx);

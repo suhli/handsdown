@@ -73,6 +73,7 @@ pub struct ExplorerPanel {
     expanded_dirs: HashSet<PathBuf>,
     loaded_dirs: HashMap<PathBuf, Vec<DirEntryInfo>>,
     loading_dirs: HashSet<PathBuf>,
+    highlighted_workspace: Option<Uuid>,
     selected_path: Option<PathBuf>,
     inline_input: Entity<InputState>,
     inline_create: Option<InlineCreateMode>,
@@ -143,6 +144,23 @@ impl ExplorerPanel {
                 this.auto_expand_new_workspaces(cx);
                 cx.notify();
             }
+            WorkbenchEvent::HighlightWorkspace(ws_id) => {
+                let target = *ws_id;
+                this.highlighted_workspace = Some(target);
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(1600))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.highlighted_workspace == Some(target) {
+                            this.highlighted_workspace = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
             _ => {}
         }));
 
@@ -161,6 +179,7 @@ impl ExplorerPanel {
             expanded_dirs: HashSet::new(),
             loaded_dirs: HashMap::new(),
             loading_dirs: HashSet::new(),
+            highlighted_workspace: None,
             selected_path: None,
             inline_input,
             inline_create: None,
@@ -467,6 +486,7 @@ impl ExplorerPanel {
                     WorkspaceTreeItem::Workspace { workspace, depth } => {
                         let ws_id = workspace.id;
                         let is_active = Some(ws_id) == active_ws_id;
+                        let is_highlighted = self.highlighted_workspace == Some(ws_id);
                         let ws_name = workspace.name.clone();
                         let ws_env = workspace.env.clone();
 
@@ -584,10 +604,15 @@ impl ExplorerPanel {
                                     .rounded_sm()
                                     .items_center()
                                     .cursor_pointer()
-                                    .bg(if is_active {
+                                    .bg(if is_highlighted {
+                                        theme.primary.opacity(0.22)
+                                    } else if is_active {
                                         theme.list_active
                                     } else {
                                         gpui_kit::transparent_black()
+                                    })
+                                    .when(is_highlighted, |row| {
+                                        row.border_1().border_color(theme.primary)
                                     })
                                     .hover(|s| s.bg(theme.list_active.opacity(0.6)))
                                     .on_drag(DraggedTreePath(root_drag), move |_, _, _, cx| {
@@ -623,6 +648,7 @@ impl ExplorerPanel {
                                         div()
                                             .p(px(2.0))
                                             .rounded_sm()
+                                            .cursor_pointer()
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
@@ -1197,6 +1223,7 @@ impl Render for ExplorerPanel {
                                 Button::new("ws-add-dir")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(IconName::FolderPlus)
                                     .tooltip("Add Directory Workspace (Explorer)...")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1207,6 +1234,7 @@ impl Render for ExplorerPanel {
                                 Button::new("ws-add-term")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(IconName::Terminal)
                                     .tooltip("Add Terminal Workspace")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1221,6 +1249,7 @@ impl Render for ExplorerPanel {
                                 Button::new("ws-add-grp")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(IconName::LayersPlus)
                                     .tooltip("New Workspace Group")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1235,6 +1264,7 @@ impl Render for ExplorerPanel {
                                 Button::new("ws-refresh")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(IconName::RefreshCw)
                                     .tooltip("Refresh expanded directories")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1259,6 +1289,7 @@ impl Render for ExplorerPanel {
                                     Button::new("inline-ok")
                                         .xsmall()
                                         .primary()
+                                        .cursor_pointer()
                                         .label("OK")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             let raw = this

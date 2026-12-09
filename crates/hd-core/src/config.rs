@@ -355,6 +355,36 @@ pub fn default_keybindings() -> Vec<KeybindingRule> {
             description: "Quick Open File".into(),
         },
         KeybindingRule {
+            action: "editor.close_tab".into(),
+            keystroke: "ctrl-w".into(),
+            context: KeyContext::Editor,
+            description: "Close Active Tab".into(),
+        },
+        KeybindingRule {
+            action: "editor.new_tab".into(),
+            keystroke: "ctrl-t".into(),
+            context: KeyContext::Editor,
+            description: "New Editor / Terminal Tab".into(),
+        },
+        KeybindingRule {
+            action: "editor.new_file".into(),
+            keystroke: "ctrl-n".into(),
+            context: KeyContext::Editor,
+            description: "New Untitled File".into(),
+        },
+        KeybindingRule {
+            action: "editor.reopen_closed_tab".into(),
+            keystroke: "ctrl-shift-t".into(),
+            context: KeyContext::Editor,
+            description: "Reopen Last Closed Tab".into(),
+        },
+        KeybindingRule {
+            action: "editor.next_tab".into(),
+            keystroke: "ctrl-tab".into(),
+            context: KeyContext::Editor,
+            description: "Switch to Next Editor Tab".into(),
+        },
+        KeybindingRule {
             action: "workbench.global_search".into(),
             keystroke: "ctrl-shift-f".into(),
             context: KeyContext::Global,

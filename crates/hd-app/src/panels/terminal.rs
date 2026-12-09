@@ -457,6 +457,16 @@ impl TerminalPanel {
         cx.notify();
     }
 
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
+    pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.tabs.is_empty() {
+            self.close_tab(self.active_tab, cx);
+        }
+    }
+
     pub fn active_session(&self) -> Option<Arc<TerminalSession>> {
         let tab = self.tabs.get(self.active_tab)?;
         tab.panes.get(tab.active_pane).map(|p| Arc::clone(&p.session))
@@ -680,6 +690,7 @@ impl TerminalPanel {
         pane_ix: usize,
         pane: &TerminalPane,
         is_active: bool,
+        is_split: bool,
         mono_font: &str,
         font_size: f32,
         cx: &mut Context<Self>,
@@ -702,11 +713,7 @@ impl TerminalPanel {
 
         let bg_default: Hsla = rgb(0x111318).into();
         let fg_default: Hsla = rgb(0xe4e8f0).into();
-        let pane_border = if is_active {
-            cx.theme().primary
-        } else {
-            cx.theme().border
-        };
+        let split_border = cx.theme().border;
 
         div()
             .id(("term-pane", pane_ix))
@@ -714,9 +721,11 @@ impl TerminalPanel {
             .size_full()
             .overflow_hidden()
             .bg(bg_default)
-            .border_1()
-            .border_color(pane_border)
-            .p(px(4.0))
+            .cursor_text()
+            .when(is_split && pane_ix > 0, |d| {
+                d.border_l_1().border_color(split_border)
+            })
+            .p(px(6.0))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
                 if let Some(tab) = this.tabs.get_mut(this.active_tab) {
                     tab.active_pane = pane_ix;
@@ -1251,6 +1260,7 @@ impl Render for TerminalPanel {
                                         Button::new(("term-tab-ren", ix))
                                             .xsmall()
                                             .ghost()
+                                            .cursor_pointer()
                                             .label("✎")
                                             .tooltip("Rename terminal tab")
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1264,6 +1274,7 @@ impl Render for TerminalPanel {
                                         Button::new(("term-tab-x", ix))
                                             .xsmall()
                                             .ghost()
+                                            .cursor_pointer()
                                             .label("×")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.close_tab(ix, cx);
@@ -1277,6 +1288,7 @@ impl Render for TerminalPanel {
                                         Button::new("term-new-default")
                                             .xsmall()
                                             .ghost()
+                                            .cursor_pointer()
                                             .icon(IconName::Plus)
                                             .tooltip("New Terminal (default shell)")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1288,6 +1300,7 @@ impl Render for TerminalPanel {
                                         Button::new("term-new-menu")
                                             .xsmall()
                                             .ghost()
+                                            .cursor_pointer()
                                             .icon(IconName::ChevronDown)
                                             .tooltip("Select shell profile (PowerShell, CMD, WSL...)")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1305,6 +1318,7 @@ impl Render for TerminalPanel {
                                 Button::new("term-split-h")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Split H")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.split_active_tab(SplitLayout::Horizontal, cx);
@@ -1314,6 +1328,7 @@ impl Render for TerminalPanel {
                                 Button::new("term-split-v")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Split V")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.split_active_tab(SplitLayout::Vertical, cx);
@@ -1323,6 +1338,7 @@ impl Render for TerminalPanel {
                                 Button::new("term-clr-scr")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Cls")
                                     .tooltip("Clear Screen only")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1336,6 +1352,7 @@ impl Render for TerminalPanel {
                                 Button::new("term-clear-buf")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Clear Buf")
                                     .tooltip("Ctrl+Shift+K: Clear Screen, Scrollback & Saved Snapshot")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1346,6 +1363,7 @@ impl Render for TerminalPanel {
                                 Button::new("term-reset")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Reset")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(s) = this.active_session() {
@@ -1358,6 +1376,7 @@ impl Render for TerminalPanel {
                                 Button::new("term-restart")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Restart")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(s) = this.active_session() {
@@ -1370,6 +1389,7 @@ impl Render for TerminalPanel {
                                 Button::new("term-find")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Find")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_search = !this.show_search;
@@ -1380,6 +1400,7 @@ impl Render for TerminalPanel {
                                 Button::new("term-snap")
                                     .xsmall()
                                     .ghost()
+                                    .cursor_pointer()
                                     .label("Save Snap")
                                     .tooltip("Save reflow-preserving terminal snapshot")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1454,6 +1475,7 @@ impl Render for TerminalPanel {
                     .into_any_element(),
                 Some(tab) => {
                     let active_pane_ix = tab.active_pane;
+                    let is_split = tab.panes.len() > 1;
                     let rendered_panes: Vec<AnyElement> = tab
                         .panes
                         .iter()
@@ -1463,6 +1485,7 @@ impl Render for TerminalPanel {
                                 pi,
                                 pane,
                                 pi == active_pane_ix,
+                                is_split,
                                 &mono_font,
                                 font_size,
                                 cx,

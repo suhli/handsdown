@@ -34,6 +34,7 @@ pub enum WorkbenchEvent {
     },
     FsChanged(CoalescedFsBatch),
     WorkspaceChanged,
+    HighlightWorkspace(uuid::Uuid),
     ActiveEditorChanged,
     GitRefreshRequested,
     ConfigChanged,
@@ -81,31 +82,20 @@ impl WorkbenchModel {
 
         // Determine initial workspace without blocking on Git/WSL/filesystem scans
         if let Some(root) = initial_root {
-            let abs = std::fs::canonicalize(&root).unwrap_or(root);
-            if let Some(existing) = registry
-                .workspaces
-                .iter()
-                .find(|w| w.roots.first() == Some(&abs))
-                .map(|w| w.id)
-            {
+            let abs = hd_core::strip_win_extended_prefix(
+                std::fs::canonicalize(&root).unwrap_or(root),
+            );
+            if let Some(existing) = registry.find_directory_workspace(&abs, &WorkspaceEnv::Local) {
                 registry.active_workspace_id = Some(existing);
             } else {
-                let name = abs
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Workspace")
-                    .to_string();
-                let ws = WorkspaceState::new_local(name, vec![abs]);
+                let ws = WorkspaceState::new_directory(abs, WorkspaceEnv::Local);
                 registry.upsert(ws);
             }
         } else if registry.workspaces.is_empty() && !registry_path.exists() {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let name = cwd
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("HandsDown")
-                .to_string();
-            let ws = WorkspaceState::new_local(name, vec![cwd]);
+            let cwd = hd_core::strip_win_extended_prefix(
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            );
+            let ws = WorkspaceState::new_directory(cwd, WorkspaceEnv::Local);
             registry.upsert(ws);
         }
 
@@ -317,8 +307,8 @@ impl WorkbenchModel {
         }
     }
 
-    /// Creates one Directory Workspace per folder chosen via native OS Explorer folder picker
-    /// (each directory is its own Workspace; also recognizes `\\wsl.localhost\<distro>\...`).
+    /// Creates one Directory Workspace per folder chosen via native OS Explorer folder picker.
+    /// If a selected folder already exists as a Workspace, silently highlights it without duplicating or warning.
     pub fn create_workspace_from_paths(
         &mut self,
         paths: Vec<PathBuf>,
@@ -328,7 +318,8 @@ impl WorkbenchModel {
         if paths.is_empty() {
             return;
         }
-        let mut last_id = None;
+        let mut last_new_id = None;
+        let mut last_duplicate_id = None;
         for p in paths {
             let raw = p.to_string_lossy().to_string();
             let (env, root) = if let Some(unc) = hd_core::parse_wsl_unc(&raw) {
@@ -340,30 +331,32 @@ impl WorkbenchModel {
                     PathBuf::from(unc.linux_path),
                 )
             } else {
-                (WorkspaceEnv::Local, std::fs::canonicalize(&p).unwrap_or(p))
+                let clean = hd_core::strip_win_extended_prefix(
+                    std::fs::canonicalize(&p).unwrap_or(p),
+                );
+                (WorkspaceEnv::Local, clean)
             };
 
-            if let Some(existing) = self
-                .registry
-                .workspaces
-                .iter_mut()
-                .find(|w| w.primary_root() == Some(&root) && w.env == env)
-            {
-                if group_id.is_some() {
-                    existing.group_id = group_id;
+            if let Some(existing_id) = self.registry.find_directory_workspace(&root, &env) {
+                if self.registry.expand_ancestors_of_workspace(existing_id) {
+                    self.save_registry_async(cx);
                 }
-                last_id = Some(existing.id);
+                last_duplicate_id = Some(existing_id);
                 continue;
             }
 
             let mut ws = WorkspaceState::new_directory(root, env);
             ws.group_id = group_id;
-            last_id = Some(self.registry.upsert(ws));
+            last_new_id = Some(self.registry.upsert(ws));
         }
 
-        if let Some(id) = last_id {
+        if let Some(id) = last_new_id {
             self.registry.active_workspace_id = None;
             self.switch_workspace(id, cx);
+        } else if let Some(existing_id) = last_duplicate_id {
+            self.switch_workspace(existing_id, cx);
+            cx.emit(WorkbenchEvent::HighlightWorkspace(existing_id));
+            cx.notify();
         }
     }
 

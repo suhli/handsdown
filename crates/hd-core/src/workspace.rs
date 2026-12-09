@@ -233,9 +233,10 @@ impl WorkspaceRegistry {
         }
         let raw = fs::read_to_string(path)?;
         let mut reg: Self = serde_json::from_str(&raw)?;
-        // Migrate legacy names and infer WorkspaceKind accurately from roots
+        // Migrate legacy names, strip Windows \\?\ prefix, deduplicate directory workspaces, and infer WorkspaceKind
         let mut migrated = false;
-        for ws in &mut reg.workspaces {
+        let mut seen_dir_keys: HashSet<(String, String)> = HashSet::new();
+        reg.workspaces.retain_mut(|ws| {
             let inferred = if ws.roots.is_empty() {
                 WorkspaceKind::Terminal
             } else {
@@ -245,6 +246,25 @@ impl WorkspaceRegistry {
                 ws.kind = inferred;
                 migrated = true;
             }
+            if !ws.roots.is_empty() {
+                let cleaned: Vec<PathBuf> = ws
+                    .roots
+                    .iter()
+                    .cloned()
+                    .map(strip_win_extended_prefix)
+                    .collect();
+                if cleaned != ws.roots {
+                    ws.roots = cleaned;
+                    migrated = true;
+                }
+                if let Some(primary) = ws.roots.first() {
+                    let key = (format!("{:?}", ws.env), normalize_path_for_match(primary));
+                    if !seen_dir_keys.insert(key) {
+                        migrated = true;
+                        return false;
+                    }
+                }
+            }
             if is_legacy_terminal_name(&ws.name) {
                 ws.name = ws
                     .primary_root()
@@ -252,6 +272,13 @@ impl WorkspaceRegistry {
                     .and_then(|n| n.to_str())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "Terminal".to_string());
+                migrated = true;
+            }
+            true
+        });
+        if let Some(aid) = reg.active_workspace_id {
+            if !reg.workspaces.iter().any(|w| w.id == aid) {
+                reg.active_workspace_id = reg.workspaces.first().map(|w| w.id);
                 migrated = true;
             }
         }
@@ -456,6 +483,46 @@ impl WorkspaceRegistry {
             .map(|g| g.name.as_str())
     }
 
+    /// Looks up an existing Directory Workspace matching `path` and `env`
+    /// using normalized paths (handling Windows `\\?\` prefix and case-insensitivity).
+    pub fn find_directory_workspace(&self, path: &Path, env: &WorkspaceEnv) -> Option<Uuid> {
+        let target = normalize_path_for_match(path);
+        self.workspaces
+            .iter()
+            .find(|w| {
+                w.env == *env
+                    && w.primary_root()
+                        .is_some_and(|r| normalize_path_for_match(r) == target)
+            })
+            .map(|w| w.id)
+    }
+
+    /// Expands all collapsed ancestor WorkspaceGroups containing `ws_id` so it is visible.
+    pub fn expand_ancestors_of_workspace(&mut self, ws_id: Uuid) -> bool {
+        let mut cur_group = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == ws_id)
+            .and_then(|w| w.group_id);
+        let mut changed = false;
+        let mut visited = HashSet::new();
+        while let Some(gid) = cur_group {
+            if !visited.insert(gid) {
+                break;
+            }
+            if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+                if g.collapsed {
+                    g.collapsed = false;
+                    changed = true;
+                }
+                cur_group = g.parent_group_id;
+            } else {
+                break;
+            }
+        }
+        changed
+    }
+
     /// Finds the Directory Workspace whose root most specifically contains `path`
     /// (longest matching root prefix, handling Windows `\\?\` prefix & case-insensitivity).
     pub fn workspace_for_path(&self, path: &Path) -> Option<&WorkspaceState> {
@@ -598,6 +665,17 @@ impl WorkspaceRegistry {
                 .roots
                 .iter()
                 .any(|r| r.to_string_lossy().to_lowercase().contains(query))
+    }
+}
+
+pub fn strip_win_extended_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
     }
 }
 
@@ -790,5 +868,32 @@ mod tests {
             .is_none());
 
         assert_eq!(reg.all_directory_roots().len(), 3);
+    }
+
+    #[test]
+    fn find_directory_workspace_dedups_windows_extended_prefix_and_expands_ancestors() {
+        let mut reg = WorkspaceRegistry::default();
+        let g_parent = reg.create_group("Work", None).unwrap();
+        let g_child = reg.create_group("Apps", Some(g_parent)).unwrap();
+        reg.toggle_group_collapsed(g_parent);
+        reg.toggle_group_collapsed(g_child);
+
+        let mut ws = WorkspaceState::new_directory(
+            PathBuf::from(r"C:\Repos\HandsDown"),
+            WorkspaceEnv::Local,
+        );
+        ws.group_id = Some(g_child);
+        let id = reg.upsert(ws);
+
+        assert_eq!(
+            reg.find_directory_workspace(
+                Path::new(r"\\?\C:\Repos\HandsDown"),
+                &WorkspaceEnv::Local
+            ),
+            Some(id)
+        );
+        assert!(reg.expand_ancestors_of_workspace(id));
+        assert!(!reg.groups.iter().find(|g| g.id == g_parent).unwrap().collapsed);
+        assert!(!reg.groups.iter().find(|g| g.id == g_child).unwrap().collapsed);
     }
 }
