@@ -11,7 +11,7 @@ pub use cache::{BoundedLruCache, CacheStats, CancelToken};
 pub use config::{
     AppConfig, AppearanceConfig, DiffViewMode, EditorConfig, FormatterRule, GitConfig, KeyContext,
     KeybindingConflict, KeybindingRule, PerformanceConfig, SearchConfig, ShellKind,
-    TerminalConfig, TerminalProfile, ThemePreference,
+    TerminalConfig, TerminalProfile, ThemePreference, WorkspaceConfig,
 };
 pub use path_conv::{
     ParsedWslUnc, PathConversionError, convert_dropped_path_with, default_shell_kind_for_env,
@@ -19,5 +19,6 @@ pub use path_conv::{
     wsl_to_windows_path,
 };
 pub use workspace::{
-    EditorTabState, GitPanelState, QuickCommand, WorkspaceEnv, WorkspaceRegistry, WorkspaceState,
+    EditorTabState, GitPanelState, QuickCommand, WorkspaceEnv, WorkspaceGroup, WorkspaceRegistry,
+    WorkspaceState, WorkspaceTreeItem,
 };

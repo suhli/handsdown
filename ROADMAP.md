@@ -9,7 +9,7 @@
 - [x] Verified side-by-side Diff alignment with inline word highlights and large-file sparse line indexing
 
 ## Phase 1: Core Workbench — Completed
-- [x] TOML configuration (`AppConfig`) & Workspace registry (multi-root & pure terminal-only workspaces, recent/favorites)
+- [x] TOML configuration (`AppConfig`) & Workspace registry (unified Workspaces holding both directories and terminals, native OS Explorer folder picker, logical nested Workspace Groups & Sub-Groups, optional Settings toggle to separate Directory vs Terminal Workspaces, recent/favorites)
 - [x] Native GPUI window, Dark/Light/System theme switching, Activity Bar, Status Bar, Dockable Panels (`DockArea` + `DockSkin`)
 - [x] On-demand File Tree (`read_dir` depth=1 + bounded LRU cache) with `notify` watcher event coalescing
 - [x] Multi-tab Code Editor (`gpui-kit` Editor) with Tree-sitter highlighting, line numbers, folding, built-in search, safe atomic save, external modification conflict banner, auto-reload for clean buffers, copy `path:line:col`, and external Formatter runner

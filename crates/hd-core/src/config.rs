@@ -248,6 +248,14 @@ impl Default for PerformanceConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WorkspaceConfig {
+    /// When true, separates workspaces into Directory vs Terminal-only categories in Workspace lists.
+    /// When false (default), all workspaces are shown unified as Workspaces.
+    pub separate_by_type: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -256,6 +264,7 @@ pub struct AppConfig {
     pub terminal: TerminalConfig,
     pub git: GitConfig,
     pub search: SearchConfig,
+    pub workspace: WorkspaceConfig,
     pub performance: PerformanceConfig,
     pub formatters: Vec<FormatterRule>,
     pub keybindings: Vec<KeybindingRule>,
@@ -269,6 +278,7 @@ impl Default for AppConfig {
             terminal: TerminalConfig::default(),
             git: GitConfig::default(),
             search: SearchConfig::default(),
+            workspace: WorkspaceConfig::default(),
             performance: PerformanceConfig::default(),
             formatters: default_formatters(),
             keybindings: default_keybindings(),

@@ -44,7 +44,7 @@ cargo build --release -p hd-app
 
 ## Verification Status
 
-- `cargo test --workspace`: **28 passed, 0 failed** (`hd-core` 11, `hd-fs` 6, `hd-git` 5, `hd-search` 2, `hd-terminal` 4)
+- `cargo test --workspace`: **30 passed, 0 failed** (`hd-core` 13, `hd-fs` 6, `hd-git` 5, `hd-search` 2, `hd-terminal` 4)
 - Live Windows ConPTY spawn/echo/resize test: **passed**
 - Live Windows WSL2 (`Ubuntu-22.04`) `uname` + `wslpath` integration test: **passed**
 - Release binary (`target/release/handsdown.exe`, `76.45 MB`): **compiled, linked with precompiled DirectX HLSL shaders, and benchmarked** (`505 ms` cold window ready, `78.27 MB` idle working set, `~0%` idle CPU)

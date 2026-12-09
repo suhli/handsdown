@@ -13,11 +13,12 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hd_core::{CancelToken, ThemePreference, WorkspaceEnv, WorkspaceState};
+use hd_core::{CancelToken, ThemePreference, WorkspaceEnv, WorkspaceState, WorkspaceTreeItem};
 use hd_search::QuickOpenCandidate;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveOverlay {
@@ -40,6 +41,8 @@ pub struct WorkbenchView {
     settings: Entity<SettingsPanel>,
     overlay: ActiveOverlay,
     overlay_input: Entity<InputState>,
+    /// Optional parent WorkspaceGroup selected when creating a new Group or Workspace inside the switcher.
+    selected_parent_group: Option<Uuid>,
     quick_open_results: Vec<QuickOpenCandidate>,
     _subscriptions: Vec<Subscription>,
 }
@@ -199,6 +202,7 @@ impl WorkbenchView {
             settings,
             overlay: ActiveOverlay::None,
             overlay_input,
+            selected_parent_group: None,
             quick_open_results: Vec::new(),
             _subscriptions: subs,
         }
@@ -265,11 +269,247 @@ impl WorkbenchView {
         cx.notify();
     }
 
+    fn pick_workspace_via_explorer(&mut self, group_id: Option<Uuid>, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Select Folder(s) to Create Workspace".into()),
+        });
+        let wb = self.workbench.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if !paths.is_empty() {
+                    let _ = wb.update(cx, |wb, cx| {
+                        wb.create_workspace_from_paths(paths, group_id, cx);
+                    });
+                    let _ = this.update(cx, |this, cx| {
+                        this.overlay = ActiveOverlay::None;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn render_workspace_tree_rows(
+        &self,
+        items: Vec<WorkspaceTreeItem>,
+        active_id: Option<Uuid>,
+        all_group_ids: Vec<(Uuid, String)>,
+        id_offset: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        v_flex()
+            .gap(px(2.0))
+            .children(items.into_iter().enumerate().map(|(ix, item)| {
+                let row_key = id_offset + ix;
+                match item {
+                    WorkspaceTreeItem::Group {
+                        group,
+                        depth,
+                        workspace_count,
+                        child_group_count,
+                    } => {
+                        let gid = group.id;
+                        let is_target = self.selected_parent_group == Some(gid);
+                        let arrow = if group.collapsed { "▸" } else { "▾" };
+                        let counts = if child_group_count > 0 {
+                            format!("{workspace_count} ws, {child_group_count} sub")
+                        } else {
+                            format!("{workspace_count} ws")
+                        };
+
+                        h_flex()
+                            .id(("ws-grp", row_key))
+                            .pl(px((depth * 16 + 6) as f32))
+                            .pr_2()
+                            .py_1()
+                            .justify_between()
+                            .items_center()
+                            .rounded_sm()
+                            .bg(if is_target {
+                                theme.primary.opacity(0.16)
+                            } else {
+                                theme.secondary.opacity(0.55)
+                            })
+                            .child(
+                                h_flex()
+                                    .id(("ws-grp-lbl", row_key))
+                                    .gap_2()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.workbench.update(cx, |wb, cx| {
+                                            wb.toggle_workspace_group(gid, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(div().text_xs().child(format!("{arrow} ▣ {}", group.name)))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(counts),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(("grp-sub", row_key))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if is_target { "[Target]" } else { "+Sub" })
+                                            .tooltip("Select this Group as parent for creating a Sub-Group or Workspace")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.selected_parent_group == Some(gid) {
+                                                    this.selected_parent_group = None;
+                                                } else {
+                                                    this.selected_parent_group = Some(gid);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("grp-del", row_key))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("×")
+                                            .tooltip("Remove Group (member Workspaces & Sub-Groups are preserved)")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.selected_parent_group == Some(gid) {
+                                                    this.selected_parent_group = None;
+                                                }
+                                                this.workbench.update(cx, |wb, cx| {
+                                                    wb.delete_workspace_group(gid, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                    WorkspaceTreeItem::Workspace { workspace, depth } => {
+                        let id = workspace.id;
+                        let is_active = Some(id) == active_id;
+                        let star = if workspace.favorite { "★" } else { "☆" };
+                        let cur_group = workspace.group_id;
+                        // Cycle target group: None -> g0 -> g1 -> ... -> None
+                        let next_group = if all_group_ids.is_empty() {
+                            None
+                        } else if let Some(cg) = cur_group {
+                            let pos = all_group_ids.iter().position(|(gid, _)| *gid == cg);
+                            match pos {
+                                Some(p) if p + 1 < all_group_ids.len() => Some(all_group_ids[p + 1].0),
+                                _ => None,
+                            }
+                        } else {
+                            Some(all_group_ids[0].0)
+                        };
+                        let has_groups = !all_group_ids.is_empty();
+                        let dir_badge = if workspace.roots.is_empty() {
+                            "0 dirs".to_string()
+                        } else if workspace.roots.len() == 1 {
+                            "1 dir".to_string()
+                        } else {
+                            format!("{} dirs", workspace.roots.len())
+                        };
+                        let env_text = match &workspace.env {
+                            WorkspaceEnv::Local => "Local".to_string(),
+                            WorkspaceEnv::Wsl { distro, .. } => format!("WSL:{distro}"),
+                            WorkspaceEnv::Ssh { host, .. } => format!("SSH:{host}"),
+                        };
+
+                        h_flex()
+                            .id(("ws-item", row_key))
+                            .pl(px((depth * 16 + 8) as f32))
+                            .pr_2()
+                            .py_1()
+                            .justify_between()
+                            .items_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(if is_active {
+                                theme.list_active
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme.list_active))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.overlay = ActiveOverlay::None;
+                                this.workbench.update(cx, |wb, cx| {
+                                    wb.switch_workspace(id, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(
+                                        Button::new(("ws-star", row_key))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(star)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.workbench.update(cx, |wb, cx| {
+                                                    wb.registry.toggle_favorite(id);
+                                                    let _ = wb.registry.save_to(&wb.registry_path);
+                                                    cx.notify();
+                                                });
+                                            })),
+                                    )
+                                    .child(div().text_xs().truncate().child(workspace.name)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("{dir_badge} • {env_text}")),
+                                    )
+                                    .when(has_groups, |h| {
+                                        h.child(
+                                            Button::new(("ws-mvgrp", row_key))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("→Grp")
+                                                .tooltip("Move Workspace to next Group (or Ungrouped)")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.workbench.update(cx, |wb, cx| {
+                                                        wb.assign_workspace_to_group(
+                                                            id,
+                                                            next_group,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .into_any_element()
+                    }
+                }
+            }))
+            .into_any_element()
+    }
+
     fn render_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.overlay == ActiveOverlay::None {
             return None;
         }
-        let theme = cx.theme();
+        let bg = cx.theme().background;
+        let border = cx.theme().border;
+        let list_active = cx.theme().list_active;
+        let muted_fg = cx.theme().muted_foreground;
         let query = self.overlay_input.read(cx).value().to_lowercase();
 
         let body: AnyElement = match self.overlay {
@@ -286,7 +526,7 @@ impl WorkbenchView {
                         .py_1()
                         .justify_between()
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme.list_active))
+                        .hover(move |s| s.bg(list_active))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.overlay = ActiveOverlay::None;
                             this.workbench.update(cx, |wb, cx| {
@@ -332,7 +572,7 @@ impl WorkbenchView {
                                     .py_1()
                                     .justify_between()
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme.list_active))
+                                    .hover(move |s| s.bg(list_active))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.overlay = ActiveOverlay::None;
                                         match label {
@@ -388,7 +628,7 @@ impl WorkbenchView {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(theme.muted_foreground)
+                                            .text_color(muted_fg)
                                             .child(shortcut),
                                     )
                             }),
@@ -396,83 +636,161 @@ impl WorkbenchView {
                     .into_any_element()
             }
             ActiveOverlay::WorkspaceSwitcher => {
-                let workspaces = self.workbench.read(cx).registry.workspaces.clone();
-                let active_id = self.workbench.read(cx).registry.active_workspace_id;
+                let wb = self.workbench.read(cx);
+                let active_id = wb.registry.active_workspace_id;
+                let separate_by_type = wb.config.workspace.separate_by_type;
+                let all_group_ids: Vec<(Uuid, String)> = wb
+                    .registry
+                    .groups
+                    .iter()
+                    .map(|g| (g.id, g.name.clone()))
+                    .collect();
+                let parent_label = self
+                    .selected_parent_group
+                    .and_then(|gid| wb.registry.group_name(gid))
+                    .map(|n| format!("Inside Group: {n}"))
+                    .unwrap_or_else(|| "Top-Level".into());
+                let target_parent = self.selected_parent_group;
+
+                let list_body: AnyElement = if separate_by_type {
+                    let dir_items = wb.registry.flatten_tree(&query, Some(true));
+                    let nodir_items = wb.registry.flatten_tree(&query, Some(false));
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .px_1()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted_fg)
+                                .child("Directory Workspaces"),
+                        )
+                        .child(self.render_workspace_tree_rows(
+                            dir_items,
+                            active_id,
+                            all_group_ids.clone(),
+                            0,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .px_1()
+                                .mt_2()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted_fg)
+                                .child("Terminal Workspaces"),
+                        )
+                        .child(self.render_workspace_tree_rows(
+                            nodir_items,
+                            active_id,
+                            all_group_ids,
+                            50_000,
+                            cx,
+                        ))
+                        .into_any_element()
+                } else {
+                    let items = wb.registry.flatten_tree(&query, None);
+                    self.render_workspace_tree_rows(items, active_id, all_group_ids, 0, cx)
+                };
+
                 v_flex()
-                    .max_h(px(360.0))
-                    .gap_1()
+                    .gap_2()
                     .child(
                         h_flex()
-                            .px_2()
-                            .py_1()
-                            .justify_between()
-                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Recent & Favorite Workspaces"))
+                            .gap_1()
+                            .flex_wrap()
+                            .items_center()
                             .child(
-                                Button::new("ws-new-term")
+                                Button::new("ws-add-explorer")
+                                    .xsmall()
+                                    .primary()
+                                    .label("+ Workspace (Explorer)")
+                                    .tooltip("Open OS File Explorer to select folder(s) for a new Workspace")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pick_workspace_via_explorer(target_parent, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ws-add-blank")
                                     .xsmall()
                                     .outline()
-                                    .label("+ Pure Terminal Workspace")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let ws = WorkspaceState::new_terminal_only(
-                                            "Terminal Only",
-                                            WorkspaceEnv::Local,
-                                        );
+                                    .label("+ New Workspace")
+                                    .tooltip("Create a new Workspace (add folders & terminals anytime)")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let typed = this
+                                            .overlay_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        let name = if typed.is_empty() {
+                                            format!(
+                                                "Workspace {}",
+                                                this.workbench.read(cx).registry.workspaces.len() + 1
+                                            )
+                                        } else {
+                                            typed
+                                        };
+                                        let mut ws =
+                                            WorkspaceState::new_empty(name, WorkspaceEnv::Local);
+                                        ws.group_id = target_parent;
+                                        this.overlay_input
+                                            .update(cx, |i, cx| i.set_value("", window, cx));
                                         this.overlay = ActiveOverlay::None;
                                         this.workbench.update(cx, |wb, cx| {
                                             wb.add_and_switch_workspace(ws, cx);
                                         });
                                         cx.notify();
                                     })),
-                            ),
-                    )
-                    .children(workspaces.into_iter().enumerate().map(|(ix, ws)| {
-                        let id = ws.id;
-                        let is_active = Some(id) == active_id;
-                        let star = if ws.favorite { "★" } else { "☆" };
-                        h_flex()
-                            .id(("ws-item", ix))
-                            .px_2()
-                            .py_1()
-                            .justify_between()
-                            .cursor_pointer()
-                            .bg(if is_active { theme.list_active } else { gpui_kit::transparent_black() })
-                            .hover(|s| s.bg(theme.list_active))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.overlay = ActiveOverlay::None;
-                                this.workbench.update(cx, |wb, cx| {
-                                    wb.switch_workspace(id, cx);
-                                });
-                                cx.notify();
-                            }))
+                            )
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new(("ws-star", ix))
-                                            .xsmall()
-                                            .ghost()
-                                            .label(star)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.workbench.update(cx, |wb, cx| {
-                                                    wb.registry.toggle_favorite(id);
-                                                    let _ = wb.registry.save_to(&wb.registry_path);
-                                                    cx.notify();
-                                                });
-                                            })),
-                                    )
-                                    .child(div().text_xs().child(ws.name)),
+                                Button::new("ws-add-group")
+                                    .xsmall()
+                                    .outline()
+                                    .label(if target_parent.is_some() {
+                                        "+ New Sub-Group"
+                                    } else {
+                                        "+ New Group"
+                                    })
+                                    .tooltip("Create an abstract logical Workspace Group (supports nested sub-groups)")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let typed = this
+                                            .overlay_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        let name = if typed.is_empty() {
+                                            format!(
+                                                "Group {}",
+                                                this.workbench.read(cx).registry.groups.len() + 1
+                                            )
+                                        } else {
+                                            typed
+                                        };
+                                        this.overlay_input
+                                            .update(cx, |i, cx| i.set_value("", window, cx));
+                                        this.workbench.update(cx, |wb, cx| {
+                                            wb.create_workspace_group(name, target_parent, cx);
+                                        });
+                                        cx.notify();
+                                    })),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(match ws.env {
-                                        WorkspaceEnv::Local => "Local".into(),
-                                        WorkspaceEnv::Wsl { distro, .. } => format!("WSL:{distro}"),
-                                        WorkspaceEnv::Ssh { host, .. } => format!("SSH:{host}"),
-                                    }),
-                            )
-                    }))
+                                    .text_color(muted_fg)
+                                    .child(parent_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ws-tree-scroll")
+                            .max_h(px(340.0))
+                            .overflow_y_scroll()
+                            .child(list_body),
+                    )
                     .into_any_element()
             }
         };
@@ -480,7 +798,7 @@ impl WorkbenchView {
         let header = match self.overlay {
             ActiveOverlay::QuickOpen => "Quick Open (Ctrl+P)",
             ActiveOverlay::CommandPalette => "Command Palette (Ctrl+Shift+P)",
-            ActiveOverlay::WorkspaceSwitcher => "Switch Workspace (Ctrl+Alt+W)",
+            ActiveOverlay::WorkspaceSwitcher => "Workspaces & Groups (Ctrl+Alt+W) — type name to filter or create",
             ActiveOverlay::None => "",
         };
 
@@ -494,10 +812,10 @@ impl WorkbenchView {
                 .pt(px(64.0))
                 .child(
                     v_flex()
-                        .w(px(560.0))
-                        .bg(theme.background)
+                        .w(px(600.0))
+                        .bg(bg)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(border)
                         .rounded_md()
                         .shadow_lg()
                         .p_2()

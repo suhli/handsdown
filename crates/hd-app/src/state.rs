@@ -264,6 +264,160 @@ impl WorkbenchModel {
         self.switch_workspace(id, cx);
     }
 
+    /// Creates a new Workspace from paths chosen via the native OS Explorer folder picker
+    /// (also recognizing `\\wsl.localhost\<distro>\...` paths picked in Windows Explorer).
+    pub fn create_workspace_from_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        group_id: Option<uuid::Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let first_raw = paths[0].to_string_lossy().to_string();
+        let (env, roots, name) = if let Some(unc) = hd_core::parse_wsl_unc(&first_raw) {
+            let mut linux_roots = Vec::new();
+            for p in &paths {
+                let s = p.to_string_lossy();
+                if let Some(u) = hd_core::parse_wsl_unc(&s) {
+                    linux_roots.push(PathBuf::from(u.linux_path));
+                }
+            }
+            let n = PathBuf::from(&unc.linux_path)
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or("WSL Workspace")
+                .to_string();
+            (
+                WorkspaceEnv::Wsl {
+                    distro: unc.distro,
+                    automount_root: "/mnt".into(),
+                },
+                linux_roots,
+                n,
+            )
+        } else {
+            let mut abs_roots = Vec::new();
+            for p in paths {
+                abs_roots.push(std::fs::canonicalize(&p).unwrap_or(p));
+            }
+            let n = abs_roots[0]
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or("Workspace")
+                .to_string();
+            (WorkspaceEnv::Local, abs_roots, n)
+        };
+
+        let mut ws = WorkspaceState::new(name, roots, env);
+        ws.group_id = group_id;
+        self.add_and_switch_workspace(ws, cx);
+    }
+
+    pub fn add_roots_to_active_workspace(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut added = 0usize;
+        if let Some(ws) = self.registry.active_mut() {
+            for p in paths {
+                let raw = p.to_string_lossy().to_string();
+                let target = if let WorkspaceEnv::Wsl { ref distro, .. } = ws.env {
+                    if let Some(unc) = hd_core::parse_wsl_unc(&raw) {
+                        if unc.distro.eq_ignore_ascii_case(distro) {
+                            PathBuf::from(unc.linux_path)
+                        } else {
+                            p
+                        }
+                    } else {
+                        p
+                    }
+                } else {
+                    std::fs::canonicalize(&p).unwrap_or(p)
+                };
+                if ws.add_root(target) {
+                    added += 1;
+                }
+            }
+        }
+        if added > 0 {
+            self.dir_cache.lock().clear();
+            self.quick_open_cache.lock().invalidate();
+            self.start_watcher();
+            let _ = self.registry.save_to(&self.registry_path);
+            self.status_message = format!("Added {added} folder(s) to Workspace");
+            cx.emit(WorkbenchEvent::WorkspaceChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn remove_root_from_active_workspace(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let removed = self
+            .registry
+            .active_mut()
+            .map(|ws| ws.remove_root(path))
+            .unwrap_or(false);
+        if removed {
+            self.dir_cache.lock().clear();
+            self.quick_open_cache.lock().invalidate();
+            self.start_watcher();
+            let _ = self.registry.save_to(&self.registry_path);
+            self.status_message = format!("Removed folder {}", path.display());
+            cx.emit(WorkbenchEvent::WorkspaceChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn create_workspace_group(
+        &mut self,
+        name: String,
+        parent_id: Option<uuid::Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        match self.registry.create_group(name, parent_id) {
+            Ok(_) => {
+                let _ = self.registry.save_to(&self.registry_path);
+                self.status_message = "Created Workspace Group".into();
+                cx.notify();
+            }
+            Err(err) => {
+                self.status_message = format!("Group error: {err}");
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn delete_workspace_group(&mut self, group_id: uuid::Uuid, cx: &mut Context<Self>) {
+        if self.registry.delete_group(group_id) {
+            let _ = self.registry.save_to(&self.registry_path);
+            self.status_message = "Removed Workspace Group (member workspaces kept)".into();
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_workspace_group(&mut self, group_id: uuid::Uuid, cx: &mut Context<Self>) {
+        self.registry.toggle_group_collapsed(group_id);
+        let _ = self.registry.save_to(&self.registry_path);
+        cx.notify();
+    }
+
+    pub fn assign_workspace_to_group(
+        &mut self,
+        workspace_id: uuid::Uuid,
+        group_id: Option<uuid::Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .registry
+            .assign_workspace_to_group(workspace_id, group_id)
+            .is_ok()
+        {
+            let _ = self.registry.save_to(&self.registry_path);
+            cx.notify();
+        }
+    }
+
     pub fn save_config(&mut self, cx: &mut Context<Self>) {
         if let Err(err) = self.config.save_to(&self.config_path) {
             self.status_message = format!("Failed to save config: {err}");

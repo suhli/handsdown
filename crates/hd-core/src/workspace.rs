@@ -1,6 +1,7 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -59,13 +60,29 @@ pub struct GitPanelState {
     pub filter_query: String,
 }
 
+/// Abstract logical Workspace Group (non-physical).
+/// Can organize workspaces and arbitrary nested child WorkspaceGroups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGroup {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub parent_group_id: Option<Uuid>,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceState {
     pub id: Uuid,
     pub name: String,
-    /// Empty roots represents a pure terminal-only workspace.
+    /// Project directories belonging to this Workspace (0, 1, or multiple).
+    /// Every Workspace contains its own directories + terminals + editor tabs + Git state.
     pub roots: Vec<PathBuf>,
     pub env: WorkspaceEnv,
+    /// Optional logical WorkspaceGroup membership (non-physical).
+    #[serde(default)]
+    pub group_id: Option<Uuid>,
     #[serde(default)]
     pub favorite: bool,
     pub last_opened: DateTime<Utc>,
@@ -88,30 +105,13 @@ pub struct WorkspaceState {
 const MAX_RECENT_FILES: usize = 50;
 
 impl WorkspaceState {
-    pub fn new_local(name: impl Into<String>, roots: Vec<PathBuf>) -> Self {
+    pub fn new(name: impl Into<String>, roots: Vec<PathBuf>, env: WorkspaceEnv) -> Self {
         Self {
             id: Uuid::new_v4(),
             name: name.into(),
             roots,
-            env: WorkspaceEnv::Local,
-            favorite: false,
-            last_opened: Utc::now(),
-            recent_files: Vec::new(),
-            open_tabs: Vec::new(),
-            active_tab_index: None,
-            dock_layout_json: None,
-            git_panel: GitPanelState::default(),
-            quick_commands: Vec::new(),
-            terminal_snapshot_ids: Vec::new(),
-        }
-    }
-
-    pub fn new_terminal_only(name: impl Into<String>, env: WorkspaceEnv) -> Self {
-        Self {
-            id: Uuid::new_v4(),
-            name: name.into(),
-            roots: Vec::new(),
             env,
+            group_id: None,
             favorite: false,
             last_opened: Utc::now(),
             recent_files: Vec::new(),
@@ -124,8 +124,30 @@ impl WorkspaceState {
         }
     }
 
-    pub fn is_terminal_only(&self) -> bool {
-        self.roots.is_empty()
+    pub fn new_local(name: impl Into<String>, roots: Vec<PathBuf>) -> Self {
+        Self::new(name, roots, WorkspaceEnv::Local)
+    }
+
+    pub fn new_empty(name: impl Into<String>, env: WorkspaceEnv) -> Self {
+        Self::new(name, Vec::new(), env)
+    }
+
+    pub fn has_directories(&self) -> bool {
+        !self.roots.is_empty()
+    }
+
+    pub fn add_root(&mut self, path: PathBuf) -> bool {
+        if self.roots.contains(&path) {
+            return false;
+        }
+        self.roots.push(path);
+        true
+    }
+
+    pub fn remove_root(&mut self, path: &Path) -> bool {
+        let before = self.roots.len();
+        self.roots.retain(|p| p != path);
+        self.roots.len() != before
     }
 
     pub fn primary_root(&self) -> Option<&PathBuf> {
@@ -141,13 +163,29 @@ impl WorkspaceState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum WorkspaceTreeItem {
+    Group {
+        group: WorkspaceGroup,
+        depth: usize,
+        workspace_count: usize,
+        child_group_count: usize,
+    },
+    Workspace {
+        workspace: WorkspaceState,
+        depth: usize,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkspaceRegistry {
     pub active_workspace_id: Option<Uuid>,
+    #[serde(default)]
+    pub groups: Vec<WorkspaceGroup>,
     pub workspaces: Vec<WorkspaceState>,
 }
 
-const MAX_WORKSPACES: usize = 64;
+const MAX_WORKSPACES: usize = 128;
 
 impl WorkspaceRegistry {
     pub fn default_path() -> PathBuf {
@@ -181,7 +219,6 @@ impl WorkspaceRegistry {
         } else {
             self.workspaces.insert(0, ws);
         }
-        // Keep favorites and most recent workspaces within bound.
         self.workspaces.sort_by(|a, b| {
             b.favorite
                 .cmp(&a.favorite)
@@ -208,5 +245,311 @@ impl WorkspaceRegistry {
         if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == id) {
             ws.favorite = !ws.favorite;
         }
+    }
+
+    /// Creates a new logical Workspace Group, optionally nested under `parent_group_id`.
+    pub fn create_group(
+        &mut self,
+        name: impl Into<String>,
+        parent_group_id: Option<Uuid>,
+    ) -> Result<Uuid> {
+        let name = name.into().trim().to_string();
+        if name.is_empty() {
+            bail!("workspace group name cannot be empty");
+        }
+        if let Some(pid) = parent_group_id {
+            if !self.groups.iter().any(|g| g.id == pid) {
+                bail!("parent workspace group not found");
+            }
+        }
+        let group = WorkspaceGroup {
+            id: Uuid::new_v4(),
+            name,
+            parent_group_id,
+            collapsed: false,
+        };
+        let id = group.id;
+        self.groups.push(group);
+        Ok(id)
+    }
+
+    pub fn rename_group(&mut self, group_id: Uuid, new_name: impl Into<String>) -> bool {
+        let name = new_name.into().trim().to_string();
+        if name.is_empty() {
+            return false;
+        }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == group_id) {
+            g.name = name;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_group_collapsed(&mut self, group_id: Uuid) {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == group_id) {
+            g.collapsed = !g.collapsed;
+        }
+    }
+
+    /// Moves a Workspace Group under a new parent (or top-level when `None`), rejecting cycles.
+    pub fn move_group(&mut self, group_id: Uuid, new_parent: Option<Uuid>) -> Result<()> {
+        if !self.groups.iter().any(|g| g.id == group_id) {
+            bail!("workspace group not found");
+        }
+        if let Some(target_parent) = new_parent {
+            if target_parent == group_id {
+                bail!("cannot move a group into itself");
+            }
+            if !self.groups.iter().any(|g| g.id == target_parent) {
+                bail!("target parent group not found");
+            }
+            // Walk up ancestors from target_parent to guarantee no cycle is introduced
+            let mut cursor = Some(target_parent);
+            let mut visited = HashSet::new();
+            while let Some(cid) = cursor {
+                if cid == group_id {
+                    bail!("cannot move a group into one of its descendant sub-groups");
+                }
+                if !visited.insert(cid) {
+                    break;
+                }
+                cursor = self
+                    .groups
+                    .iter()
+                    .find(|g| g.id == cid)
+                    .and_then(|g| g.parent_group_id);
+            }
+        }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == group_id) {
+            g.parent_group_id = new_parent;
+        }
+        Ok(())
+    }
+
+    /// Deletes a logical group without deleting its workspaces or sub-groups:
+    /// child groups and member workspaces are safely re-parented to the deleted group's parent.
+    pub fn delete_group(&mut self, group_id: Uuid) -> bool {
+        let Some(pos) = self.groups.iter().position(|g| g.id == group_id) else {
+            return false;
+        };
+        let parent_id = self.groups[pos].parent_group_id;
+        self.groups.remove(pos);
+
+        for child in &mut self.groups {
+            if child.parent_group_id == Some(group_id) {
+                child.parent_group_id = parent_id;
+            }
+        }
+        for ws in &mut self.workspaces {
+            if ws.group_id == Some(group_id) {
+                ws.group_id = parent_id;
+            }
+        }
+        true
+    }
+
+    pub fn assign_workspace_to_group(
+        &mut self,
+        workspace_id: Uuid,
+        group_id: Option<Uuid>,
+    ) -> Result<()> {
+        if let Some(gid) = group_id {
+            if !self.groups.iter().any(|g| g.id == gid) {
+                bail!("target workspace group not found");
+            }
+        }
+        let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == workspace_id) else {
+            bail!("workspace not found");
+        };
+        ws.group_id = group_id;
+        Ok(())
+    }
+
+    pub fn group_name(&self, group_id: Uuid) -> Option<&str> {
+        self.groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.name.as_str())
+    }
+
+    /// Produces a depth-first flattened list of logical Groups (including nested sub-groups)
+    /// and their member Workspaces, optionally filtered by `filter_query` and `only_dirs: Option<bool>`.
+    pub fn flatten_tree(
+        &self,
+        filter_query: &str,
+        only_has_dirs: Option<bool>,
+    ) -> Vec<WorkspaceTreeItem> {
+        let q = filter_query.trim().to_lowercase();
+        let mut out = Vec::new();
+        let mut visited_groups = HashSet::new();
+
+        // Top-level groups first
+        self.collect_group_children(None, 0, &q, only_has_dirs, &mut visited_groups, &mut out);
+
+        // Top-level ungrouped workspaces (or orphaned workspaces whose group no longer exists)
+        for ws in &self.workspaces {
+            let is_top_level = match ws.group_id {
+                None => true,
+                Some(gid) => !self.groups.iter().any(|g| g.id == gid),
+            };
+            if is_top_level && Self::workspace_matches(ws, &q, only_has_dirs) {
+                out.push(WorkspaceTreeItem::Workspace {
+                    workspace: ws.clone(),
+                    depth: 0,
+                });
+            }
+        }
+
+        out
+    }
+
+    fn collect_group_children(
+        &self,
+        parent: Option<Uuid>,
+        depth: usize,
+        query: &str,
+        only_has_dirs: Option<bool>,
+        visited: &mut HashSet<Uuid>,
+        out: &mut Vec<WorkspaceTreeItem>,
+    ) {
+        let child_groups: Vec<&WorkspaceGroup> = self
+            .groups
+            .iter()
+            .filter(|g| g.parent_group_id == parent)
+            .collect();
+
+        for g in child_groups {
+            if !visited.insert(g.id) {
+                continue;
+            }
+            let direct_ws: Vec<&WorkspaceState> = self
+                .workspaces
+                .iter()
+                .filter(|w| w.group_id == Some(g.id) && Self::workspace_matches(w, query, only_has_dirs))
+                .collect();
+            let sub_count = self
+                .groups
+                .iter()
+                .filter(|sg| sg.parent_group_id == Some(g.id))
+                .count();
+
+            out.push(WorkspaceTreeItem::Group {
+                group: g.clone(),
+                depth,
+                workspace_count: direct_ws.len(),
+                child_group_count: sub_count,
+            });
+
+            if !g.collapsed || !query.is_empty() {
+                self.collect_group_children(
+                    Some(g.id),
+                    depth + 1,
+                    query,
+                    only_has_dirs,
+                    visited,
+                    out,
+                );
+                for ws in direct_ws {
+                    out.push(WorkspaceTreeItem::Workspace {
+                        workspace: ws.clone(),
+                        depth: depth + 1,
+                    });
+                }
+            }
+        }
+    }
+
+    fn workspace_matches(ws: &WorkspaceState, query: &str, only_has_dirs: Option<bool>) -> bool {
+        if let Some(want_dirs) = only_has_dirs {
+            if ws.has_directories() != want_dirs {
+                return false;
+            }
+        }
+        if query.is_empty() {
+            return true;
+        }
+        ws.name.to_lowercase().contains(query)
+            || ws
+                .roots
+                .iter()
+                .any(|r| r.to_string_lossy().to_lowercase().contains(query))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_workspace_groups_prevent_cycles_and_reparent_safely() {
+        let mut reg = WorkspaceRegistry::default();
+        let g_work = reg.create_group("Work", None).unwrap();
+        let g_backend = reg.create_group("Backend", Some(g_work)).unwrap();
+        let g_infra = reg.create_group("Infra", Some(g_backend)).unwrap();
+
+        // Cycle prevention: moving Work into its descendant Infra must fail!
+        assert!(reg.move_group(g_work, Some(g_infra)).is_err());
+        assert!(reg.move_group(g_work, Some(g_work)).is_err());
+
+        let ws_api = WorkspaceState::new_local("api-server", vec![PathBuf::from("C:/dev/api")]);
+        let ws_ops = WorkspaceState::new_empty("ops-console", WorkspaceEnv::Local);
+        let id_api = reg.upsert(ws_api);
+        let id_ops = reg.upsert(ws_ops);
+        reg.assign_workspace_to_group(id_api, Some(g_backend))
+            .unwrap();
+        reg.assign_workspace_to_group(id_ops, Some(g_infra))
+            .unwrap();
+
+        let tree = reg.flatten_tree("", None);
+        // Work(0) -> Backend(1) -> Infra(2) -> ops-console(3), api-server(2)
+        assert_eq!(tree.len(), 5);
+
+        // Separate by type filter
+        let dir_only = reg.flatten_tree("", Some(true));
+        let ws_dir_count = dir_only
+            .iter()
+            .filter(|i| matches!(i, WorkspaceTreeItem::Workspace { .. }))
+            .count();
+        assert_eq!(ws_dir_count, 1);
+
+        let no_dir_only = reg.flatten_tree("", Some(false));
+        let ws_nodir_count = no_dir_only
+            .iter()
+            .filter(|i| matches!(i, WorkspaceTreeItem::Workspace { .. }))
+            .count();
+        assert_eq!(ws_nodir_count, 1);
+
+        // Deleting Backend safely re-parents Infra AND api-server to Work!
+        assert!(reg.delete_group(g_backend));
+        assert_eq!(
+            reg.groups.iter().find(|g| g.id == g_infra).unwrap().parent_group_id,
+            Some(g_work)
+        );
+        assert_eq!(
+            reg.workspaces.iter().find(|w| w.id == id_api).unwrap().group_id,
+            Some(g_work)
+        );
+
+        // Round-trip persistence
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("workspaces.json");
+        reg.save_to(&path).unwrap();
+        let loaded = WorkspaceRegistry::load_or_default(&path).unwrap();
+        assert_eq!(loaded.groups.len(), 2);
+        assert_eq!(loaded.workspaces.len(), 2);
+    }
+
+    #[test]
+    fn workspace_can_add_and_remove_multiple_directory_roots() {
+        let mut ws = WorkspaceState::new_empty("My Workspace", WorkspaceEnv::Local);
+        assert!(!ws.has_directories());
+        assert!(ws.add_root(PathBuf::from("C:/proj/a")));
+        assert!(!ws.add_root(PathBuf::from("C:/proj/a"))); // dedup
+        assert!(ws.add_root(PathBuf::from("C:/proj/b")));
+        assert!(ws.has_directories());
+        assert_eq!(ws.roots.len(), 2);
+        assert!(ws.remove_root(Path::new("C:/proj/a")));
+        assert_eq!(ws.roots.len(), 1);
     }
 }

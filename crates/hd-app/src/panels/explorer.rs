@@ -54,7 +54,7 @@ impl ExplorerPanel {
         let focus_handle = cx.focus_handle();
         let open_path_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Path (e.g. C:\\Projects\\app or /home/dev in WSL)")
+                .placeholder("Paste folder path (Windows or WSL /home/dev)")
         });
 
         let mut subs = Vec::new();
@@ -83,7 +83,7 @@ impl ExplorerPanel {
             if let InputEvent::PressEnter { .. } = ev {
                 let raw = input.read(cx).value().trim().to_string();
                 if !raw.is_empty() {
-                    this.open_workspace_path(raw, window, cx);
+                    this.add_or_open_manual_path(raw, window, cx);
                 }
             }
         }));
@@ -144,20 +144,57 @@ impl ExplorerPanel {
         cx.notify();
     }
 
-    fn open_workspace_path(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens native OS File Explorer / Finder folder picker to add folder(s) to the active Workspace,
+    /// or to create a brand-new Workspace when `create_new_workspace` is true.
+    fn pick_folders_via_os_explorer(
+        &mut self,
+        create_new_workspace: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = if create_new_workspace {
+            "Select Folder(s) for New Workspace"
+        } else {
+            "Add Folder(s) to Current Workspace"
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some(prompt.into()),
+        });
+        let wb = self.workbench.clone();
+        cx.spawn(async move |_, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if !paths.is_empty() {
+                    let _ = wb.update(cx, |wb, cx| {
+                        if create_new_workspace {
+                            wb.create_workspace_from_paths(paths, None, cx);
+                        } else {
+                            wb.add_roots_to_active_workspace(paths, cx);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn add_or_open_manual_path(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
         let path = PathBuf::from(&raw);
         let ws = if let Some(unc) = hd_core::parse_wsl_unc(&raw) {
             let name = PathBuf::from(&unc.linux_path)
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("WSL")
+                .unwrap_or("Workspace")
                 .to_string();
-            let mut w = WorkspaceState::new_local(name, vec![PathBuf::from(&unc.linux_path)]);
-            w.env = WorkspaceEnv::Wsl {
-                distro: unc.distro,
-                automount_root: "/mnt".into(),
-            };
-            w
+            WorkspaceState::new(
+                name,
+                vec![PathBuf::from(&unc.linux_path)],
+                WorkspaceEnv::Wsl {
+                    distro: unc.distro,
+                    automount_root: "/mnt".into(),
+                },
+            )
         } else if path.exists() {
             let abs = std::fs::canonicalize(&path).unwrap_or(path);
             let name = abs
@@ -182,18 +219,6 @@ impl ExplorerPanel {
         });
     }
 
-    fn flatten_visible_rows(&self, roots: &[PathBuf]) -> Vec<(usize, DirEntryInfo)> {
-        let mut out = Vec::new();
-        for root in roots {
-            if let Some(entries) = self.loaded_dirs.get(root) {
-                for entry in entries {
-                    self.collect_node(entry, 0, &mut out);
-                }
-            }
-        }
-        out
-    }
-
     fn collect_node(&self, entry: &DirEntryInfo, depth: usize, out: &mut Vec<(usize, DirEntryInfo)>) {
         out.push((depth, entry.clone()));
         if entry.is_dir && self.expanded.contains(&entry.path) {
@@ -214,13 +239,12 @@ impl Render for ExplorerPanel {
         let ws_name = ws
             .as_ref()
             .map(|w| w.name.clone())
-            .unwrap_or_else(|| "No Workspace".into());
+            .unwrap_or_else(|| "Workspace".into());
         let env_label = match ws.as_ref().map(|w| &w.env) {
             Some(WorkspaceEnv::Wsl { distro, .. }) => format!("WSL: {distro}"),
             Some(WorkspaceEnv::Ssh { host, .. }) => format!("SSH: {host}"),
             _ => "Local".to_string(),
         };
-        let rows = self.flatten_visible_rows(&roots);
 
         v_flex()
             .size_full()
@@ -238,10 +262,12 @@ impl Render for ExplorerPanel {
                         h_flex()
                             .gap_1()
                             .items_center()
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
                                     .child(ws_name),
                             )
                             .child(
@@ -258,30 +284,34 @@ impl Render for ExplorerPanel {
                         h_flex()
                             .gap_1()
                             .child(
-                                Button::new("exp-open-folder")
+                                Button::new("exp-add-folder")
                                     .xsmall()
                                     .ghost()
                                     .label("+Dir")
-                                    .tooltip("Open local folder or WSL path")
+                                    .tooltip("Browse via OS Explorer to add folder(s) to current Workspace")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_open_box = !this.show_open_box;
-                                        cx.notify();
+                                        this.pick_folders_via_os_explorer(false, cx);
                                     })),
                             )
                             .child(
-                                Button::new("exp-term-ws")
+                                Button::new("exp-new-ws")
                                     .xsmall()
                                     .ghost()
-                                    .label("+Term")
-                                    .tooltip("New pure terminal workspace")
+                                    .label("+WS")
+                                    .tooltip("Browse via OS Explorer to create a new Workspace")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let ws = WorkspaceState::new_terminal_only(
-                                            "Terminal Workspace",
-                                            WorkspaceEnv::Local,
-                                        );
-                                        this.workbench.update(cx, |wb, cx| {
-                                            wb.add_and_switch_workspace(ws, cx);
-                                        });
+                                        this.pick_folders_via_os_explorer(true, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("exp-path-box")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Path")
+                                    .tooltip("Type or paste a local/WSL path")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_open_box = !this.show_open_box;
+                                        cx.notify();
                                     })),
                             )
                             .child(
@@ -311,9 +341,10 @@ impl Render for ExplorerPanel {
                                 .primary()
                                 .label("Open")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    let raw = this.open_path_input.read(cx).value().trim().to_string();
+                                    let raw =
+                                        this.open_path_input.read(cx).value().trim().to_string();
                                     if !raw.is_empty() {
-                                        this.open_workspace_path(raw, window, cx);
+                                        this.add_or_open_manual_path(raw, window, cx);
                                     }
                                 })),
                         ),
@@ -337,88 +368,152 @@ impl Render for ExplorerPanel {
                     .p_1()
                     .when(roots.is_empty(), |this| {
                         this.child(
-                            div()
+                            v_flex()
                                 .p_3()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("Terminal-only workspace (no project directories). Click +Dir to open a folder."),
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("No folders attached to this Workspace yet. A Workspace holds both folders and terminals."),
+                                )
+                                .child(
+                                    Button::new("exp-empty-pick")
+                                        .xsmall()
+                                        .primary()
+                                        .label("Add Folder via Explorer...")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_folders_via_os_explorer(false, cx);
+                                        })),
+                                ),
                         )
                     })
-                    .children(rows.into_iter().enumerate().map(|(ix, (depth, entry))| {
-                        let is_selected = self.selected_path.as_ref() == Some(&entry.path);
-                        let is_expanded = self.expanded.contains(&entry.path);
-                        let icon = if entry.is_dir {
-                            if is_expanded { "▾ " } else { "▸ " }
-                        } else {
-                            "  "
-                        };
-                        let path_for_click = entry.path.clone();
-                        let path_for_term = entry.path.clone();
-                        let is_dir = entry.is_dir;
-                        let bg = if is_selected {
-                            theme.list_active
-                        } else {
-                            gpui_kit::transparent_black()
-                        };
+                    .children(roots.iter().enumerate().map(|(ri, root)| {
+                        let root_name = root
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| root.to_string_lossy().to_string());
+                        let root_for_rm = root.clone();
+                        let show_root_hdr = roots.len() > 1;
+                        let mut rows = Vec::new();
+                        if let Some(entries) = self.loaded_dirs.get(root) {
+                            for entry in entries {
+                                self.collect_node(entry, 0, &mut rows);
+                            }
+                        }
 
-                        h_flex()
-                            .id(("tree-row", ix))
-                            .w_full()
-                            .pl(px((depth * 14 + 6) as f32))
-                            .pr_1()
-                            .py(px(2.0))
-                            .rounded_sm()
-                            .bg(bg)
-                            .hover(|s| s.bg(theme.list_active.opacity(0.6)))
-                            .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_path = Some(path_for_click.clone());
-                                if is_dir {
-                                    this.toggle_dir(path_for_click.clone(), cx);
+                        v_flex()
+                            .when(show_root_hdr, |v| {
+                                v.child(
+                                    h_flex()
+                                        .px_1()
+                                        .py(px(2.0))
+                                        .mt_1()
+                                        .justify_between()
+                                        .items_center()
+                                        .bg(theme.secondary.opacity(0.65))
+                                        .rounded_sm()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .truncate()
+                                                .child(root_name),
+                                        )
+                                        .child(
+                                            Button::new(("rm-root", ri))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("×")
+                                                .tooltip("Remove folder from Workspace")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.workbench.update(cx, |wb, cx| {
+                                                        wb.remove_root_from_active_workspace(
+                                                            &root_for_rm,
+                                                            cx,
+                                                        );
+                                                    });
+                                                })),
+                                        ),
+                                )
+                            })
+                            .children(rows.into_iter().enumerate().map(|(ix, (depth, entry))| {
+                                let is_selected = self.selected_path.as_ref() == Some(&entry.path);
+                                let is_expanded = self.expanded.contains(&entry.path);
+                                let icon = if entry.is_dir {
+                                    if is_expanded { "▾ " } else { "▸ " }
                                 } else {
-                                    this.workbench.update(cx, |wb, cx| {
-                                        wb.open_file(path_for_click.clone(), None, cx);
-                                    });
-                                }
-                            }))
-                            .child(
+                                    "  "
+                                };
+                                let path_for_click = entry.path.clone();
+                                let path_for_term = entry.path.clone();
+                                let is_dir = entry.is_dir;
+                                let bg = if is_selected {
+                                    theme.list_active
+                                } else {
+                                    gpui_kit::transparent_black()
+                                };
+
                                 h_flex()
-                                    .gap_1()
-                                    .overflow_hidden()
+                                    .id(("tree-row", ri * 100_000 + ix))
+                                    .w_full()
+                                    .pl(px((depth * 14 + 6) as f32))
+                                    .pr_1()
+                                    .py(px(2.0))
+                                    .rounded_sm()
+                                    .bg(bg)
+                                    .hover(|s| s.bg(theme.list_active.opacity(0.6)))
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_path = Some(path_for_click.clone());
+                                        if is_dir {
+                                            this.toggle_dir(path_for_click.clone(), cx);
+                                        } else {
+                                            this.workbench.update(cx, |wb, cx| {
+                                                wb.open_file(path_for_click.clone(), None, cx);
+                                            });
+                                        }
+                                    }))
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(icon),
+                                        h_flex()
+                                            .gap_1()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(icon),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .truncate()
+                                                    .font_weight(if is_dir {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .child(entry.name),
+                                            ),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .truncate()
-                                            .font_weight(if is_dir {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .child(entry.name),
-                                    ),
-                            )
-                            .child(
-                                Button::new(("send-term", ix))
-                                    .xsmall()
-                                    .ghost()
-                                    .label(">_")
-                                    .tooltip("Insert converted path into active Terminal")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.workbench.update(cx, |_, cx| {
-                                            cx.emit(WorkbenchEvent::SendPathToTerminal(
-                                                path_for_term.clone(),
-                                            ));
-                                        });
-                                    })),
-                            )
+                                        Button::new(("send-term", ri * 100_000 + ix))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(">_")
+                                            .tooltip("Insert converted path into active Terminal")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.workbench.update(cx, |_, cx| {
+                                                    cx.emit(WorkbenchEvent::SendPathToTerminal(
+                                                        path_for_term.clone(),
+                                                    ));
+                                                });
+                                            })),
+                                    )
+                            }))
                     })),
             )
     }

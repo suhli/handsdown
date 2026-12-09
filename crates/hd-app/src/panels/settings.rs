@@ -157,6 +157,23 @@ impl Render for SettingsPanel {
                                     .gap_2()
                                     .flex_wrap()
                                     .child(
+                                        Button::new("set-ws-sep")
+                                            .xsmall()
+                                            .outline()
+                                            .label(format!(
+                                                "Separate Workspaces by Type (Dir/Term): {}",
+                                                if cfg.workspace.separate_by_type { "ON" } else { "OFF" }
+                                            ))
+                                            .tooltip("Toggle whether Directory Workspaces and Terminal-only Workspaces are grouped separately in Workspace lists")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.workbench.update(cx, |wb, cx| {
+                                                    wb.config.workspace.separate_by_type =
+                                                        !wb.config.workspace.separate_by_type;
+                                                    wb.save_config(cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("set-wrap")
                                             .xsmall()
                                             .outline()
