@@ -126,6 +126,15 @@ impl ExplorerPanel {
                 }
             }
             WorkbenchEvent::WorkspaceChanged | WorkbenchEvent::ConfigChanged => {
+                let valid_ids: HashSet<Uuid> = this
+                    .workbench
+                    .read(cx)
+                    .registry
+                    .workspaces
+                    .iter()
+                    .map(|w| w.id)
+                    .collect();
+                this.expanded_workspaces.retain(|id| valid_ids.contains(id));
                 this.ensure_active_workspace_expanded(cx);
                 cx.notify();
             }
@@ -724,10 +733,15 @@ impl ExplorerPanel {
                     .text_color(color)
                     .cursor_pointer()
                     .hover(move |s| s.bg(list_active))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.context_menu = None;
-                        on_click(this, window, cx);
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = None;
+                            on_click(this, window, cx);
+                            cx.notify();
+                        }),
+                    )
                     .child(label)
                     .into_any_element(),
             );
@@ -970,12 +984,25 @@ impl ExplorerPanel {
             div()
                 .absolute()
                 .inset_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.context_menu = None;
-                        cx.notify();
-                    }),
+                // Dismiss backdrop as sibling behind the menu so clicks on menu items never bubble into it
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                cx.notify();
+                            }),
+                        ),
                 )
                 .child(
                     v_flex()
@@ -990,6 +1017,7 @@ impl ExplorerPanel {
                         .border_1()
                         .border_color(theme.border)
                         .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .children(actions),
                 )
                 .into_any_element(),

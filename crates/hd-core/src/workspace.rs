@@ -456,6 +456,47 @@ impl WorkspaceRegistry {
             .map(|g| g.name.as_str())
     }
 
+    /// Finds the Directory Workspace whose root most specifically contains `path`
+    /// (longest matching root prefix, handling Windows `\\?\` prefix & case-insensitivity).
+    pub fn workspace_for_path(&self, path: &Path) -> Option<&WorkspaceState> {
+        let norm_target = normalize_path_for_match(path);
+        let mut best: Option<(usize, &WorkspaceState)> = None;
+        for ws in &self.workspaces {
+            for root in &ws.roots {
+                let norm_root = normalize_path_for_match(root);
+                if norm_root.is_empty() {
+                    continue;
+                }
+                let matches = norm_target == norm_root
+                    || norm_target
+                        .strip_prefix(&norm_root)
+                        .is_some_and(|rest| rest.starts_with('/'));
+                if matches {
+                    let score = norm_root.len();
+                    if best.map(|(b, _)| score > b).unwrap_or(true) {
+                        best = Some((score, ws));
+                    }
+                }
+            }
+        }
+        best.map(|(_, ws)| ws)
+    }
+
+    /// Returns deduplicated roots across all Directory Workspaces.
+    pub fn all_directory_roots(&self) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for ws in &self.workspaces {
+            for r in &ws.roots {
+                let key = normalize_path_for_match(r);
+                if seen.insert(key) {
+                    out.push(r.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Produces a depth-first flattened list of logical Groups (including nested sub-groups)
     /// and their member Workspaces, optionally filtered by `filter_query` and `only_dirs: Option<bool>`.
     pub fn flatten_tree(
@@ -557,6 +598,26 @@ impl WorkspaceRegistry {
                 .roots
                 .iter()
                 .any(|r| r.to_string_lossy().to_lowercase().contains(query))
+    }
+}
+
+pub fn normalize_path_for_match(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(&raw);
+    let mut normalized = stripped.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    #[cfg(windows)]
+    {
+        normalized.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
     }
 }
 
@@ -692,5 +753,42 @@ mod tests {
         assert!(reg.remove_workspace(term_id));
         assert_eq!(reg.workspaces.len(), 1);
         assert_eq!(reg.active_workspace_id, Some(dir_id));
+    }
+
+    #[test]
+    fn workspace_for_path_matches_longest_root_and_normalizes_prefix() {
+        let mut reg = WorkspaceRegistry::default();
+        let parent_ws = WorkspaceState::new_directory(
+            PathBuf::from(r"C:\Repos"),
+            WorkspaceEnv::Local,
+        );
+        let child_ws = WorkspaceState::new_directory(
+            PathBuf::from(r"\\?\C:\Repos\HandsDown"),
+            WorkspaceEnv::Local,
+        );
+        let other_ws = WorkspaceState::new_directory(
+            PathBuf::from(r"C:\Other"),
+            WorkspaceEnv::Local,
+        );
+        let parent_id = reg.upsert(parent_ws);
+        let child_id = reg.upsert(child_ws);
+        let _other_id = reg.upsert(other_ws);
+
+        let hit_child = reg
+            .workspace_for_path(Path::new(r"C:\Repos\HandsDown\crates\hd-app\src\main.rs"))
+            .unwrap();
+        assert_eq!(hit_child.id, child_id);
+
+        let hit_parent = reg
+            .workspace_for_path(Path::new(r"C:\Repos\sibling\readme.md"))
+            .unwrap();
+        assert_eq!(hit_parent.id, parent_id);
+
+        // Must NOT false-match prefix "C:/Repos" against "C:/ReposExtra/a.rs"
+        assert!(reg
+            .workspace_for_path(Path::new(r"C:\ReposExtra\a.rs"))
+            .is_none());
+
+        assert_eq!(reg.all_directory_roots().len(), 3);
     }
 }

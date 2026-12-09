@@ -1,8 +1,9 @@
-use crate::state::WorkbenchModel;
+use crate::state::{WorkbenchEvent, WorkbenchModel};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hd_core::CancelToken;
@@ -11,6 +12,18 @@ use hd_search::{
     search_workspace,
 };
 use std::path::PathBuf;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchScope {
+    /// Default: searches the Workspace containing the currently open Editor file
+    /// (falling back to the active Directory Workspace when no file is open).
+    EditorWorkspace,
+    /// Searches across all Directory Workspaces in the registry.
+    AllWorkspaces,
+    /// Searches a specific Workspace by ID.
+    Workspace(Uuid),
+}
 
 pub struct SearchPanel {
     workbench: Entity<WorkbenchModel>,
@@ -19,6 +32,8 @@ pub struct SearchPanel {
     include_input: Entity<InputState>,
     exclude_input: Entity<InputState>,
     replace_input: Entity<InputState>,
+    scope: SearchScope,
+    scope_menu_open: bool,
     case_sensitive: bool,
     whole_word: bool,
     is_regex: bool,
@@ -67,11 +82,29 @@ impl SearchPanel {
         let exclude_input = cx.new(|cx| InputState::new(window, cx).placeholder("Exclude glob (e.g. target/**)"));
         let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with..."));
 
-        let sub = cx.subscribe_in(&query_input, window, |this, _, ev, _, cx| {
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(&query_input, window, |this, _, ev, _, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.run_search(cx);
             }
-        });
+        }));
+        subs.push(cx.subscribe(&workbench, |this, wb, ev, cx| match ev {
+            WorkbenchEvent::ActiveEditorChanged | WorkbenchEvent::WorkspaceChanged => {
+                if let SearchScope::Workspace(id) = this.scope {
+                    let exists = wb
+                        .read(cx)
+                        .registry
+                        .workspaces
+                        .iter()
+                        .any(|w| w.id == id && w.has_directories());
+                    if !exists {
+                        this.scope = SearchScope::EditorWorkspace;
+                    }
+                }
+                cx.notify();
+            }
+            _ => {}
+        }));
 
         Self {
             workbench,
@@ -80,6 +113,8 @@ impl SearchPanel {
             include_input,
             exclude_input,
             replace_input,
+            scope: SearchScope::EditorWorkspace,
+            scope_menu_open: false,
             case_sensitive: false,
             whole_word: false,
             is_regex: false,
@@ -89,7 +124,63 @@ impl SearchPanel {
             summary: SearchSummary::default(),
             replace_preview: Vec::new(),
             status_text: "Enter pattern and press Enter".into(),
-            _subscriptions: vec![sub],
+            _subscriptions: subs,
+        }
+    }
+
+    fn resolve_search_roots(&self, cx: &App) -> (String, Vec<PathBuf>) {
+        let wb = self.workbench.read(cx);
+        match self.scope {
+            SearchScope::EditorWorkspace => {
+                if let Some(ws) = wb.editor_workspace() {
+                    let prefix = if wb
+                        .active_editor_path
+                        .as_deref()
+                        .and_then(|p| wb.workspace_for_path(p))
+                        .is_some()
+                    {
+                        format!("Editor: {}", ws.name)
+                    } else {
+                        format!("Current: {}", ws.name)
+                    };
+                    (prefix, ws.roots.clone())
+                } else if let Some(parent) = wb
+                    .active_editor_path
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                {
+                    let name = parent
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Folder");
+                    (format!("Editor: {name}"), vec![parent.to_path_buf()])
+                } else {
+                    ("Editor (no folder)".into(), Vec::new())
+                }
+            }
+            SearchScope::AllWorkspaces => {
+                let roots = wb.registry.all_directory_roots();
+                (format!("All Workspaces ({})", roots.len()), roots)
+            }
+            SearchScope::Workspace(id) => {
+                if let Some(ws) = wb.registry.workspaces.iter().find(|w| w.id == id) {
+                    (ws.name.clone(), ws.roots.clone())
+                } else if let Some(ws) = wb.editor_workspace() {
+                    (format!("Editor: {}", ws.name), ws.roots.clone())
+                } else {
+                    ("No folder".into(), Vec::new())
+                }
+            }
+        }
+    }
+
+    fn select_scope(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
+        self.scope = scope;
+        self.scope_menu_open = false;
+        if !self.query_input.read(cx).value().trim().is_empty() {
+            self.run_search(cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -131,12 +222,19 @@ impl SearchPanel {
             cx.notify();
             return;
         }
-        let roots = self.workbench.read(cx).active_roots();
+        let (scope_label, roots) = self.resolve_search_roots(cx);
+        if roots.is_empty() {
+            self.summary = SearchSummary::default();
+            self.replace_preview.clear();
+            self.status_text = format!("No searchable directories in {scope_label}");
+            cx.notify();
+            return;
+        }
         let cancel = CancelToken::new();
         self.active_cancel = Some(cancel.clone());
         self.searching = true;
         self.replace_preview.clear();
-        self.status_text = "Searching...".into();
+        self.status_text = format!("Searching {scope_label}...");
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -149,10 +247,11 @@ impl SearchPanel {
                 match res {
                     Ok(summary) => {
                         this.status_text = format!(
-                            "{} matches in {} files{}",
+                            "{} matches in {} files ({}){}",
                             summary.total_matches,
                             summary.files_matched,
-                            if summary.truncated { " (capped)" } else { "" }
+                            scope_label,
+                            if summary.truncated { " • capped" } else { "" }
                         );
                         this.summary = summary;
                     }
@@ -210,21 +309,233 @@ impl SearchPanel {
     }
 }
 
+impl SearchPanel {
+    fn render_scope_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.scope_menu_open {
+            return None;
+        }
+        let theme = cx.theme();
+        let wb = self.workbench.read(cx);
+        let editor_ws_name = wb
+            .editor_workspace()
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| "none".into());
+        let dir_workspaces: Vec<(Uuid, String)> = wb
+            .registry
+            .workspaces
+            .iter()
+            .filter(|w| w.has_directories())
+            .map(|w| (w.id, w.name.clone()))
+            .collect();
+        let all_count = wb.registry.all_directory_roots().len();
+
+        let list_active = theme.list_active;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let bg = theme.background;
+        let border = theme.border;
+
+        let mut items: Vec<AnyElement> = Vec::new();
+
+        // Option 1: Editor Workspace (default)
+        let is_editor = self.scope == SearchScope::EditorWorkspace;
+        items.push(
+            h_flex()
+                .id("srch-scope-opt-editor")
+                .px_2()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(if is_editor { list_active } else { transparent_black() })
+                .hover(move |s| s.bg(list_active))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_scope(SearchScope::EditorWorkspace, cx);
+                    }),
+                )
+                .child(Icon::new(IconName::File).xsmall().text_color(muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(fg)
+                        .truncate()
+                        .child(format!("Editor Workspace ({editor_ws_name})")),
+                )
+                .into_any_element(),
+        );
+
+        // Option 2: All Workspaces
+        let is_all = self.scope == SearchScope::AllWorkspaces;
+        items.push(
+            h_flex()
+                .id("srch-scope-opt-all")
+                .px_2()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(if is_all { list_active } else { transparent_black() })
+                .hover(move |s| s.bg(list_active))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select_scope(SearchScope::AllWorkspaces, cx);
+                    }),
+                )
+                .child(Icon::new(IconName::Folders).xsmall().text_color(muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(fg)
+                        .truncate()
+                        .child(format!("All Workspaces ({all_count})")),
+                )
+                .into_any_element(),
+        );
+
+        if !dir_workspaces.is_empty() {
+            items.push(div().my(px(2.0)).h(px(1.0)).w_full().bg(border).into_any_element());
+            for (ix, (ws_id, ws_name)) in dir_workspaces.into_iter().enumerate() {
+                let selected = self.scope == SearchScope::Workspace(ws_id);
+                items.push(
+                    h_flex()
+                        .id(("srch-scope-opt-ws", ix))
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(if selected { list_active } else { transparent_black() })
+                        .hover(move |s| s.bg(list_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.select_scope(SearchScope::Workspace(ws_id), cx);
+                            }),
+                        )
+                        .child(Icon::new(IconName::Folder).xsmall().text_color(muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(fg)
+                                .truncate()
+                                .child(ws_name),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.scope_menu_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .id("srch-scope-menu")
+                        .absolute()
+                        .top(px(62.0))
+                        .left(px(8.0))
+                        .right(px(8.0))
+                        .max_h(px(260.0))
+                        .overflow_y_scroll()
+                        .p_1()
+                        .gap(px(2.0))
+                        .rounded_md()
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(items),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for SearchPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let primary_root = self.workbench.read(cx).primary_root();
+        let bg_sidebar = theme.sidebar;
+        let fg = theme.foreground;
+        let border = theme.border;
+        let muted_fg = theme.muted_foreground;
+        let secondary = theme.secondary;
+        let list_active = theme.list_active;
+        let danger = theme.danger;
+        let success = theme.success;
+
+        let (scope_label, active_search_roots) = self.resolve_search_roots(cx);
+        let is_all_scope = self.scope == SearchScope::AllWorkspaces;
+        let dropdown = self.render_scope_dropdown(cx);
+
+        // Precompute display labels for result groups without holding `wb` read lock across closures
+        let group_labels: Vec<String> = {
+            let wb = self.workbench.read(cx);
+            self.summary
+                .groups
+                .iter()
+                .map(|group| {
+                    if let Some(ws) = wb.workspace_for_path(&group.path) {
+                        let rel = ws
+                            .roots
+                            .iter()
+                            .find_map(|r| group.path.strip_prefix(r).ok())
+                            .unwrap_or(&group.path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if is_all_scope {
+                            format!("[{}] {}", ws.name, rel)
+                        } else {
+                            rel
+                        }
+                    } else {
+                        active_search_roots
+                            .iter()
+                            .find_map(|r| group.path.strip_prefix(r).ok())
+                            .unwrap_or(&group.path)
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    }
+                })
+                .collect()
+        };
 
         v_flex()
+            .relative()
             .size_full()
-            .bg(theme.sidebar)
-            .text_color(theme.foreground)
+            .bg(bg_sidebar)
+            .text_color(fg)
             .child(
                 v_flex()
                     .p_2()
                     .gap_1()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(border)
                     .child(
                         h_flex()
                             .gap_1()
@@ -242,6 +553,51 @@ impl Render for SearchPanel {
                                         }
                                     })),
                             ),
+                    )
+                    .child(
+                        // Workspace search scope selector dropdown trigger
+                        h_flex()
+                            .id("srch-scope-trigger")
+                            .w_full()
+                            .px_2()
+                            .py(px(3.0))
+                            .gap_1()
+                            .items_center()
+                            .justify_between()
+                            .rounded_sm()
+                            .bg(secondary.opacity(0.6))
+                            .border_1()
+                            .border_color(border)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(list_active))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.scope_menu_open = !this.scope_menu_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(
+                                        Icon::new(if is_all_scope {
+                                            IconName::Folders
+                                        } else {
+                                            IconName::Folder
+                                        })
+                                        .xsmall()
+                                        .text_color(muted_fg),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .truncate()
+                                            .child(scope_label),
+                                    ),
+                            )
+                            .child(Icon::new(IconName::ChevronDown).xsmall().text_color(muted_fg)),
                     )
                     .child(
                         h_flex()
@@ -318,7 +674,7 @@ impl Render for SearchPanel {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_color(muted_fg)
                             .child(self.status_text.clone()),
                     ),
             )
@@ -334,7 +690,7 @@ impl Render for SearchPanel {
                                 .mb_2()
                                 .p_1()
                                 .rounded_sm()
-                                .bg(theme.secondary)
+                                .bg(secondary)
                                 .child(
                                     div()
                                         .text_xs()
@@ -347,24 +703,22 @@ impl Render for SearchPanel {
                                         .text_xs()
                                         .child(
                                             div()
-                                                .text_color(theme.danger)
+                                                .text_color(danger)
                                                 .child(format!("- L{}: {}", item.line_number, item.before)),
                                         )
                                         .child(
                                             div()
-                                                .text_color(theme.success)
+                                                .text_color(success)
                                                 .child(format!("+ L{}: {}", item.line_number, item.after)),
                                         )
                                 })),
                         )
                     })
                     .children(self.summary.groups.iter().enumerate().map(|(gi, group)| {
-                        let rel = primary_root
-                            .as_ref()
-                            .and_then(|r| group.path.strip_prefix(r).ok())
-                            .unwrap_or(&group.path)
-                            .to_string_lossy()
-                            .replace('\\', "/");
+                        let rel = group_labels
+                            .get(gi)
+                            .cloned()
+                            .unwrap_or_else(|| group.path.to_string_lossy().to_string());
                         v_flex()
                             .mb_2()
                             .child(
@@ -372,7 +726,7 @@ impl Render for SearchPanel {
                                     .px_1()
                                     .py(px(2.0))
                                     .justify_between()
-                                    .bg(theme.secondary.opacity(0.6))
+                                    .bg(secondary.opacity(0.6))
                                     .rounded_sm()
                                     .child(
                                         div()
@@ -384,7 +738,7 @@ impl Render for SearchPanel {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(theme.muted_foreground)
+                                            .text_color(muted_fg)
                                             .child(format!("{}", group.matches.len())),
                                     ),
                             )
@@ -397,7 +751,7 @@ impl Render for SearchPanel {
                                     .py(px(2.0))
                                     .gap_2()
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme.list_active))
+                                    .hover(move |s| s.bg(list_active))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.workbench.update(cx, |wb, cx| {
                                             wb.open_file(target_path.clone(), Some(line_no), cx);
@@ -406,7 +760,7 @@ impl Render for SearchPanel {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(theme.muted_foreground)
+                                            .text_color(muted_fg)
                                             .child(format!("{line_no}:")),
                                     )
                                     .child(
@@ -418,5 +772,6 @@ impl Render for SearchPanel {
                             }))
                     })),
             )
+            .when_some(dropdown, |this, menu| this.child(menu))
     }
 }

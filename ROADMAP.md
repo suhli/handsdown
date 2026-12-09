@@ -13,7 +13,7 @@
 - [x] Native GPUI window, Dark/Light/System theme switching, icon-only Activity Bar with hover tooltips, Status Bar, Dockable Panels (`DockArea` + `DockSkin`)
 - [x] On-demand File Tree (`read_dir` depth=1 + bounded LRU cache) with `notify` watcher event coalescing
 - [x] Multi-tab Code Editor (`gpui-kit` Editor) with Tree-sitter highlighting, line numbers, folding, built-in search, safe atomic save, external modification conflict banner, auto-reload for clean buffers, copy `path:line:col`, and external Formatter runner
-- [x] Quick Open (`Ctrl+P` on-demand `nucleo-matcher`), Command Palette (`Ctrl+Shift+P`), Ripgrep Global Search with Replace Preview & Apply
+- [x] Quick Open (`Ctrl+P` on-demand `nucleo-matcher`), Command Palette (`Ctrl+Shift+P`), Ripgrep Global Search with Workspace Scope selector (defaulting to active Editor file's Workspace, with dropdown for All Workspaces or any specific Workspace) and Replace Preview & Apply
 - [x] Quick Commands & Settings Panel (Theme, Editor, Terminal, Git, Keybindings search/conflict detection/reset, Performance Diagnostics)
 
 ## Phase 2: Terminal & WSL Backend — Completed

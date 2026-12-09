@@ -192,6 +192,7 @@ impl EditorPanel {
             if let Some(ln) = line {
                 self.jump_to_line(ln, window, cx);
             }
+            self.sync_open_count(cx);
             cx.notify();
             return;
         }
@@ -604,7 +605,9 @@ impl EditorPanel {
         if self.tabs.is_empty() {
             self.active_index = None;
         } else if let Some(active) = self.active_index {
-            if active >= self.tabs.len() {
+            if ix < active {
+                self.active_index = Some(active - 1);
+            } else if active >= self.tabs.len() {
                 self.active_index = Some(self.tabs.len() - 1);
             }
         }
@@ -614,8 +617,13 @@ impl EditorPanel {
 
     fn sync_open_count(&self, cx: &mut Context<Self>) {
         let count = self.tabs.len();
-        self.workbench.update(cx, |wb, _| {
+        let active_path = self
+            .active_index
+            .and_then(|ix| self.tabs.get(ix))
+            .map(|t| t.path.clone());
+        self.workbench.update(cx, |wb, cx| {
             wb.open_editors_count = count;
+            wb.set_active_editor_path(active_path, cx);
         });
     }
 }
@@ -684,6 +692,7 @@ impl Render for EditorPanel {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.active_index = Some(ix);
+                                        this.sync_open_count(cx);
                                         cx.notify();
                                     }))
                                     .child(div().text_xs().child(label))

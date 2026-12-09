@@ -33,6 +33,7 @@ pub enum WorkbenchEvent {
     },
     FsChanged(CoalescedFsBatch),
     WorkspaceChanged,
+    ActiveEditorChanged,
     GitRefreshRequested,
     ConfigChanged,
 }
@@ -64,6 +65,7 @@ pub struct WorkbenchModel {
     pub status_message: String,
     pub active_terminals_count: usize,
     pub open_editors_count: usize,
+    pub active_editor_path: Option<PathBuf>,
 }
 
 impl EventEmitter<WorkbenchEvent> for WorkbenchModel {}
@@ -94,7 +96,7 @@ impl WorkbenchModel {
                 let ws = WorkspaceState::new_local(name, vec![abs]);
                 registry.upsert(ws);
             }
-        } else if registry.active().is_none() {
+        } else if registry.workspaces.is_empty() && !registry_path.exists() {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let name = cwd
                 .file_name()
@@ -139,6 +141,7 @@ impl WorkbenchModel {
             status_message: "Ready".to_string(),
             active_terminals_count: 0,
             open_editors_count: 0,
+            active_editor_path: None,
         }
     }
 
@@ -341,8 +344,59 @@ impl WorkbenchModel {
         id
     }
 
+    pub fn set_active_editor_path(
+        &mut self,
+        path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_editor_path != path {
+            self.active_editor_path = path;
+            cx.emit(WorkbenchEvent::ActiveEditorChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn workspace_for_path(&self, path: &Path) -> Option<&WorkspaceState> {
+        self.registry.workspace_for_path(path)
+    }
+
+    /// Resolves the default Workspace for Global Search:
+    /// 1) the Workspace owning the currently active Editor file;
+    /// 2) otherwise the active Workspace (if it has directories);
+    /// 3) otherwise the first Directory Workspace.
+    pub fn editor_workspace(&self) -> Option<&WorkspaceState> {
+        if let Some(ref p) = self.active_editor_path {
+            if let Some(ws) = self.registry.workspace_for_path(p) {
+                return Some(ws);
+            }
+        }
+        if let Some(active) = self.active_workspace() {
+            if active.has_directories() {
+                return Some(active);
+            }
+        }
+        self.registry
+            .workspaces
+            .iter()
+            .find(|w| w.has_directories())
+    }
+
     pub fn remove_workspace(&mut self, id: uuid::Uuid, cx: &mut Context<Self>) {
+        let was_active = self.registry.active_workspace_id == Some(id);
         if self.registry.remove_workspace(id) {
+            self.dir_cache.lock().clear();
+            self.quick_open_cache.lock().invalidate();
+            if was_active {
+                if let Some(ws) = self.registry.active().cloned() {
+                    if let Ok(b) = create_backend(&ws.env) {
+                        self.backend = Arc::from(b);
+                    }
+                    self.start_watcher();
+                } else {
+                    self.backend = Arc::new(LocalBackend::new());
+                    self.watcher = None;
+                }
+            }
             let _ = self.registry.save_to(&self.registry_path);
             self.status_message = "Removed Workspace".into();
             cx.emit(WorkbenchEvent::WorkspaceChanged);

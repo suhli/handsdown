@@ -509,7 +509,20 @@ impl WorkbenchView {
                                                     cx.notify();
                                                 })),
                                         )
-                                    }),
+                                    })
+                                    .child(
+                                        Button::new(("ws-del", row_key))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("×")
+                                            .tooltip("Remove Workspace")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.workbench.update(cx, |wb, cx| {
+                                                    wb.remove_workspace(id, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
                             .into_any_element()
                     }
