@@ -695,6 +695,13 @@ impl Render for EditorPanel {
                                         this.sync_open_count(cx);
                                         cx.notify();
                                     }))
+                                    .on_mouse_down(
+                                        MouseButton::Middle,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.close_tab(ix, cx);
+                                        }),
+                                    )
                                     .child(div().text_xs().child(label))
                                     .child(
                                         Button::new(("ed-tab-close", ix))

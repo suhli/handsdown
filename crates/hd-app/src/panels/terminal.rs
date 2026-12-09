@@ -1,9 +1,10 @@
 use crate::state::{DraggedTreePath, WorkbenchEvent, WorkbenchModel};
 use alacritty_terminal::vte::ansi::CursorShape;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hd_core::{ShellKind, TerminalProfile, WslBackend, format_dropped_paths};
@@ -56,6 +57,7 @@ pub struct TerminalPanel {
     search_hits: Vec<TerminalSearchHit>,
     rename_input: Entity<InputState>,
     renaming_tab: Option<usize>,
+    profile_menu_open: bool,
     ime_preedit: Option<String>,
     notice: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -269,6 +271,7 @@ impl TerminalPanel {
             search_hits: Vec::new(),
             rename_input,
             renaming_tab: None,
+            profile_menu_open: false,
             ime_preedit: None,
             notice: None,
             _subscriptions: subs,
@@ -1084,7 +1087,111 @@ impl Render for TerminalPanel {
             .and_then(|s| s.current_cwd())
             .unwrap_or_default();
 
+        let profile_dropdown: Option<AnyElement> = if self.profile_menu_open {
+            let bg = theme.background;
+            let border = theme.border;
+            let list_active = theme.list_active;
+            let fg = theme.foreground;
+            let muted = theme.muted_foreground;
+            let prof_items: Vec<AnyElement> = profiles
+                .iter()
+                .enumerate()
+                .map(|(pi, prof)| {
+                    let prof_clone = prof.clone();
+                    let name = prof.name.clone();
+                    let badge = match prof.kind {
+                        ShellKind::Wsl { .. } => "WSL",
+                        ShellKind::Pwsh => "PS7",
+                        ShellKind::PowerShell => "PS",
+                        ShellKind::Cmd => "CMD",
+                        ShellKind::Bash => "Bash",
+                        ShellKind::Zsh => "Zsh",
+                        ShellKind::Fish => "Fish",
+                        ShellKind::Custom => "Shell",
+                    };
+                    h_flex()
+                        .id(("term-prof-item", pi))
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(list_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.profile_menu_open = false;
+                                this.spawn_new_tab(Some(prof_clone.clone()), cx);
+                            }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(Icon::new(IconName::Terminal).xsmall().text_color(muted))
+                                .child(div().text_xs().text_color(fg).truncate().child(name)),
+                        )
+                        .child(div().text_xs().text_color(muted).child(badge))
+                        .into_any_element()
+                })
+                .collect();
+
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.profile_menu_open = false;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("term-profile-dropdown")
+                            .absolute()
+                            .top(px(30.0))
+                            .left(px(8.0))
+                            .w(px(230.0))
+                            .max_h(px(240.0))
+                            .overflow_y_scroll()
+                            .p_1()
+                            .gap(px(2.0))
+                            .rounded_md()
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child("New Terminal Profile"),
+                            )
+                            .children(prof_items),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
         v_flex()
+            .relative()
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev, _, cx| {
@@ -1132,6 +1239,13 @@ impl Render for TerminalPanel {
                                         window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     }))
+                                    .on_mouse_down(
+                                        MouseButton::Middle,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.close_tab(ix, cx);
+                                        }),
+                                    )
                                     .child(div().text_xs().child(title))
                                     .child(
                                         Button::new(("term-tab-ren", ix))
@@ -1156,16 +1270,32 @@ impl Render for TerminalPanel {
                                             })),
                                     )
                             }))
-                            .children(profiles.into_iter().take(5).enumerate().map(|(pi, prof)| {
-                                let label = format!("+ {}", prof.name);
-                                Button::new(("term-prof", pi))
-                                    .xsmall()
-                                    .ghost()
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.spawn_new_tab(Some(prof.clone()), cx);
-                                    }))
-                            })),
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .child(
+                                        Button::new("term-new-default")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Plus)
+                                            .tooltip("New Terminal (default shell)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.profile_menu_open = false;
+                                                this.spawn_new_tab(None, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("term-new-menu")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::ChevronDown)
+                                            .tooltip("Select shell profile (PowerShell, CMD, WSL...)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.profile_menu_open = !this.profile_menu_open;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -1356,5 +1486,6 @@ impl Render for TerminalPanel {
                     }
                 }
             })
+            .when_some(profile_dropdown, |this, menu| this.child(menu))
     }
 }

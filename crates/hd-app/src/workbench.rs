@@ -8,8 +8,8 @@ use crate::panels::terminal::TerminalPanel;
 use crate::state::{WorkbenchEvent, WorkbenchModel};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dock::{DockArea, DockLayout, DockPlacement, DockSkin, panel_handle};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -17,7 +17,6 @@ use gpui_kit::*;
 use hd_core::{CancelToken, ThemePreference, WorkspaceEnv, WorkspaceTreeItem};
 use hd_search::QuickOpenCandidate;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -29,11 +28,26 @@ pub enum ActiveOverlay {
     WorkspaceSwitcher,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftSidebarTab {
+    Workspace,
+    Search,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainViewTab {
+    Editor,
+    Git,
+    Settings,
+}
+
 pub struct WorkbenchView {
     workbench: Entity<WorkbenchModel>,
     focus_handle: FocusHandle,
-    dock_area: Entity<DockArea>,
-    _dock_skin: Rc<DockSkin>,
+    active_sidebar: LeftSidebarTab,
+    left_sidebar_open: bool,
+    active_main: MainViewTab,
+    terminal_open: bool,
     explorer: Entity<ExplorerPanel>,
     search: Entity<SearchPanel>,
     editor: Entity<EditorPanel>,
@@ -79,42 +93,26 @@ impl WorkbenchView {
         let terminal = cx.new(|cx| TerminalPanel::new(workbench.clone(), window, cx));
         let settings = cx.new(|cx| SettingsPanel::new(workbench.clone(), window, cx));
 
-        let (dock_area, dock_skin) = DockSkin::dock_area("handsdown-main", Some(1), window, cx);
-        let left_layout = DockLayout::tabs()
-            .panel_view(panel_handle(explorer.clone()), cx)
-            .panel_view(panel_handle(search.clone()), cx);
-        let center_layout = DockLayout::tabs()
-            .panel_view(panel_handle(editor.clone()), cx)
-            .panel_view(panel_handle(git.clone()), cx)
-            .panel_view(panel_handle(settings.clone()), cx);
-        let bottom_layout = DockLayout::tabs().panel_view(panel_handle(terminal.clone()), cx);
-
-        dock_area.update(cx, |area, cx| {
-            area.set_center(center_layout, window, cx);
-            area.set_dock(DockPlacement::Left, left_layout, window, cx);
-            area.set_dock_size(DockPlacement::Left, px(260.0), window, cx);
-            area.set_dock(DockPlacement::Bottom, bottom_layout, window, cx);
-            area.set_dock_size(DockPlacement::Bottom, px(260.0), window, cx);
-        });
-
         let overlay_input = cx.new(|cx| InputState::new(window, cx).placeholder("Type to search..."));
 
         let mut subs = Vec::new();
-        subs.push(cx.subscribe_in(&workbench, window, |this, _, ev, window, cx| match ev {
+        subs.push(cx.subscribe_in(&workbench, window, |this, _, ev, _, cx| match ev {
+            WorkbenchEvent::OpenFile { .. } => {
+                this.active_main = MainViewTab::Editor;
+                cx.notify();
+            }
             WorkbenchEvent::OpenTerminalAt { .. } => {
-                this.dock_area.update(cx, |area, cx| {
-                    if !area.is_dock_open(DockPlacement::Bottom) {
-                        area.toggle_dock(DockPlacement::Bottom, window, cx);
-                    }
-                });
+                this.terminal_open = true;
+                cx.notify();
             }
             WorkbenchEvent::OpenGitForWorkspace => {
-                this.select_panel(&this.git.clone(), window, cx);
+                this.active_main = MainViewTab::Git;
                 this.git.update(cx, |g, cx| g.refresh_all(cx));
+                cx.notify();
             }
             _ => {}
         }));
-        subs.push(cx.subscribe_in(&overlay_input, window, |this, input, ev, window, cx| {
+        subs.push(cx.subscribe_in(&overlay_input, window, |this, input, ev, _, cx| {
             match ev {
                 InputEvent::Change => {
                     if this.overlay == ActiveOverlay::QuickOpen {
@@ -127,10 +125,10 @@ impl WorkbenchView {
                     if this.overlay == ActiveOverlay::QuickOpen {
                         if let Some(first) = this.quick_open_results.first().cloned() {
                             this.overlay = ActiveOverlay::None;
+                            this.active_main = MainViewTab::Editor;
                             this.workbench.update(cx, |wb, cx| {
                                 wb.open_file(first.abs_path, None, cx);
                             });
-                            this.select_panel(&this.editor.clone(), window, cx);
                         }
                     }
                     cx.notify();
@@ -207,8 +205,10 @@ impl WorkbenchView {
         Self {
             workbench,
             focus_handle,
-            dock_area,
-            _dock_skin: dock_skin,
+            active_sidebar: LeftSidebarTab::Workspace,
+            left_sidebar_open: true,
+            active_main: MainViewTab::Editor,
+            terminal_open: true,
             explorer,
             search,
             editor,
@@ -223,16 +223,19 @@ impl WorkbenchView {
         }
     }
 
-    fn select_panel<P: gpui_kit::component::dock::BasePanel>(
-        &self,
-        panel: &Entity<P>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let id = gpui_kit::component::dock::PanelId::from(panel.entity_id());
-        self.dock_area.update(cx, |area, cx| {
-            area.select_panel(id, window, cx);
-        });
+    fn toggle_or_select_sidebar(&mut self, tab: LeftSidebarTab, cx: &mut Context<Self>) {
+        if self.left_sidebar_open && self.active_sidebar == tab {
+            self.left_sidebar_open = false;
+        } else {
+            self.active_sidebar = tab;
+            self.left_sidebar_open = true;
+        }
+        cx.notify();
+    }
+
+    fn select_main(&mut self, tab: MainViewTab, cx: &mut Context<Self>) {
+        self.active_main = tab;
+        cx.notify();
     }
 
     fn open_overlay(
@@ -245,15 +248,45 @@ impl WorkbenchView {
         self.overlay_input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
         });
+        // Immediately focus the overlay input so Ctrl+P / Ctrl+Shift+P / Ctrl+Alt+W can be typed into right away
+        let handle = self.overlay_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+
         if which == ActiveOverlay::QuickOpen {
-            let roots = self.workbench.read(cx).active_roots();
-            let respect_gi = self.workbench.read(cx).config.search.respect_gitignore;
-            self.workbench
-                .read(cx)
-                .quick_open_cache
-                .lock()
-                .refresh_if_needed(&roots, respect_gi, &CancelToken::new());
+            // Serve existing cache immediately without blocking UI, then refresh asynchronously
             self.update_quick_open_matches("", cx);
+            let wb_ent = self.workbench.clone();
+            let roots = self
+                .workbench
+                .read(cx)
+                .editor_workspace()
+                .map(|w| w.roots.clone())
+                .unwrap_or_else(|| self.workbench.read(cx).active_roots());
+            let respect_gi = self.workbench.read(cx).config.search.respect_gitignore;
+            cx.spawn(async move |this, cx| {
+                let refreshed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut tmp = hd_search::QuickOpenCache::new(
+                            10_000,
+                            Duration::from_secs(60),
+                        );
+                        tmp.refresh_if_needed(&roots, respect_gi, &CancelToken::new());
+                        tmp
+                    })
+                    .await;
+                let _ = wb_ent.update(cx, |wb, _| {
+                    *wb.quick_open_cache.lock() = refreshed;
+                });
+                let _ = this.update(cx, |this, cx| {
+                    if this.overlay == ActiveOverlay::QuickOpen {
+                        let q = this.overlay_input.read(cx).value().to_string();
+                        this.update_quick_open_matches(&q, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -556,12 +589,12 @@ impl WorkbenchView {
                         .justify_between()
                         .cursor_pointer()
                         .hover(move |s| s.bg(list_active))
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.overlay = ActiveOverlay::None;
+                            this.active_main = MainViewTab::Editor;
                             this.workbench.update(cx, |wb, cx| {
                                 wb.open_file(abs.clone(), None, cx);
                             });
-                            this.select_panel(&this.editor.clone(), window, cx);
                             cx.notify();
                         }))
                         .child(div().text_xs().child(item.rel_path.clone()))
@@ -609,7 +642,8 @@ impl WorkbenchView {
                                                 this.open_overlay(ActiveOverlay::QuickOpen, window, cx)
                                             }
                                             "Global Search (ripgrep)" => {
-                                                this.select_panel(&this.search.clone(), window, cx)
+                                                this.active_sidebar = LeftSidebarTab::Search;
+                                                this.left_sidebar_open = true;
                                             }
                                             "Save Active File" => {
                                                 this.editor.update(cx, |e, cx| e.save_active(false, cx))
@@ -618,21 +652,20 @@ impl WorkbenchView {
                                                 this.editor.update(cx, |e, cx| e.format_active(window, cx))
                                             }
                                             "Toggle Bottom Terminal Dock" => {
-                                                this.dock_area.update(cx, |a, cx| {
-                                                    a.toggle_dock(DockPlacement::Bottom, window, cx)
-                                                })
+                                                this.terminal_open = !this.terminal_open;
                                             }
                                             "New Terminal Tab" => {
+                                                this.terminal_open = true;
                                                 this.terminal.update(cx, |t, cx| t.spawn_new_tab(None, cx))
                                             }
                                             "Clear Terminal Buffer & Snapshot" => {
                                                 this.terminal.update(cx, |t, cx| t.clear_active_buffer(cx))
                                             }
                                             "Focus Git & Review Panel" => {
-                                                this.select_panel(&this.git.clone(), window, cx)
+                                                this.select_main(MainViewTab::Git, cx);
                                             }
                                             "Create Agent Review Baseline" => {
-                                                this.select_panel(&this.git.clone(), window, cx);
+                                                this.select_main(MainViewTab::Git, cx);
                                                 this.git.update(cx, |g, cx| g.create_review_baseline(cx));
                                             }
                                             "Switch Workspace" => {
@@ -640,7 +673,7 @@ impl WorkbenchView {
                                             }
                                             "Toggle Dark / Light Theme" => this.toggle_theme(window, cx),
                                             "Open Settings & Keybindings" => {
-                                                this.select_panel(&this.settings.clone(), window, cx)
+                                                this.select_main(MainViewTab::Settings, cx);
                                             }
                                             "Toggle Performance Diagnostics" => {
                                                 this.workbench.update(cx, |wb, cx| {
@@ -841,6 +874,13 @@ impl WorkbenchView {
                 .flex()
                 .justify_center()
                 .pt(px(64.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.overlay = ActiveOverlay::None;
+                        cx.notify();
+                    }),
+                )
                 .child(
                     v_flex()
                         .w(px(600.0))
@@ -851,6 +891,7 @@ impl WorkbenchView {
                         .shadow_lg()
                         .p_2()
                         .gap_2()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             h_flex()
                                 .justify_between()
@@ -914,27 +955,25 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &SwitchWorkspace, window, cx| {
                 this.open_overlay(ActiveOverlay::WorkspaceSwitcher, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &GlobalSearch, window, cx| {
-                this.dock_area.update(cx, |a, cx| {
-                    if !a.is_dock_open(DockPlacement::Left) {
-                        a.toggle_dock(DockPlacement::Left, window, cx);
-                    }
-                });
-                this.select_panel(&this.search.clone(), window, cx);
+            .on_action(cx.listener(|this, _: &GlobalSearch, _, cx| {
+                this.active_sidebar = LeftSidebarTab::Search;
+                this.left_sidebar_open = true;
+                cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &FocusExplorer, window, cx| {
-                this.select_panel(&this.explorer.clone(), window, cx);
+            .on_action(cx.listener(|this, _: &FocusExplorer, _, cx| {
+                this.active_sidebar = LeftSidebarTab::Workspace;
+                this.left_sidebar_open = true;
+                cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &FocusGit, window, cx| {
-                this.select_panel(&this.git.clone(), window, cx);
+            .on_action(cx.listener(|this, _: &FocusGit, _, cx| {
+                this.select_main(MainViewTab::Git, cx);
             }))
-            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.select_panel(&this.settings.clone(), window, cx);
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.select_main(MainViewTab::Settings, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
-                this.dock_area.update(cx, |a, cx| {
-                    a.toggle_dock(DockPlacement::Bottom, window, cx);
-                });
+            .on_action(cx.listener(|this, _: &ToggleTerminal, _, cx| {
+                this.terminal_open = !this.terminal_open;
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SaveFile, _, cx| {
                 this.editor.update(cx, |e, cx| e.save_active(false, cx));
@@ -956,12 +995,14 @@ impl Render for WorkbenchView {
                     cx.emit(crate::state::WorkbenchEvent::GitRefreshRequested);
                 });
             }))
-            .on_action(cx.listener(|this, _: &CreateReviewBaseline, window, cx| {
-                this.select_panel(&this.git.clone(), window, cx);
+            .on_action(cx.listener(|this, _: &CreateReviewBaseline, _, cx| {
+                this.select_main(MainViewTab::Git, cx);
                 this.git.update(cx, |g, cx| g.create_review_baseline(cx));
             }))
             .on_action(cx.listener(|this, _: &NewTerminalTab, _, cx| {
+                this.terminal_open = true;
                 this.terminal.update(cx, |t, cx| t.spawn_new_tab(None, cx));
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
                 if this.overlay != ActiveOverlay::None {
@@ -969,19 +1010,90 @@ impl Render for WorkbenchView {
                     cx.notify();
                 }
             }))
-            .child(
-                // Main body: Activity Bar + DockArea
+            .child({
+                let ws_active =
+                    self.left_sidebar_open && self.active_sidebar == LeftSidebarTab::Workspace;
+                let srch_active =
+                    self.left_sidebar_open && self.active_sidebar == LeftSidebarTab::Search;
+                let ed_active = self.active_main == MainViewTab::Editor;
+                let git_active = self.active_main == MainViewTab::Git;
+                let set_active = self.active_main == MainViewTab::Settings;
+                let term_active = self.terminal_open;
+                let accent = theme.primary;
+                let active_bg = theme.list_active;
+
+                let act_wrap = |active: bool, btn: Button| {
+                    h_flex()
+                        .w_full()
+                        .justify_center()
+                        .items_center()
+                        .relative()
+                        .py(px(2.0))
+                        .bg(if active { active_bg } else { transparent_black() })
+                        .when(active, |h| {
+                            h.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(4.0))
+                                    .bottom(px(4.0))
+                                    .w(px(2.5))
+                                    .rounded_r_sm()
+                                    .bg(accent),
+                            )
+                        })
+                        .child(btn)
+                };
+
+                let main_view: AnyElement = match self.active_main {
+                    MainViewTab::Editor => self.editor.clone().into_any_element(),
+                    MainViewTab::Git => self.git.clone().into_any_element(),
+                    MainViewTab::Settings => self.settings.clone().into_any_element(),
+                };
+
+                let right_area: AnyElement = if self.terminal_open {
+                    v_resizable("hd-right-split")
+                        .child(resizable_panel().child(main_view))
+                        .child(
+                            resizable_panel()
+                                .size(px(260.0))
+                                .size_range(px(120.0)..px(560.0))
+                                .child(self.terminal.clone()),
+                        )
+                        .into_any_element()
+                } else {
+                    div().size_full().child(main_view).into_any_element()
+                };
+
+                let content_area: AnyElement = if self.left_sidebar_open {
+                    let sidebar_view: AnyElement = match self.active_sidebar {
+                        LeftSidebarTab::Workspace => self.explorer.clone().into_any_element(),
+                        LeftSidebarTab::Search => self.search.clone().into_any_element(),
+                    };
+                    h_resizable("hd-main-split")
+                        .child(
+                            resizable_panel()
+                                .size(px(260.0))
+                                .size_range(px(170.0)..px(520.0))
+                                .child(sidebar_view),
+                        )
+                        .child(resizable_panel().child(right_area))
+                        .into_any_element()
+                } else {
+                    right_area
+                };
+
+                // Main body: Icon-Only Activity Bar + Resizable Left Sidebar / Main / Bottom Terminal
                 h_flex()
                     .flex_1()
                     .size_full()
                     .overflow_hidden()
                     .child(
-                        // Compact Icon-Only Activity Bar (hover tooltips show full names)
                         v_flex()
-                            .w(px(42.0))
+                            .w(px(44.0))
                             .h_full()
                             .py_2()
-                            .gap_2()
+                            .gap_1()
                             .items_center()
                             .justify_between()
                             .bg(theme.tab_bar)
@@ -989,71 +1101,80 @@ impl Render for WorkbenchView {
                             .border_color(theme.border)
                             .child(
                                 v_flex()
-                                    .gap_2()
+                                    .w_full()
+                                    .gap_1()
                                     .items_center()
-                                    .child(
+                                    .child(act_wrap(
+                                        ws_active,
                                         Button::new("act-ws")
                                             .small()
                                             .ghost()
                                             .icon(IconName::Folders)
                                             .tooltip("Workspace (Ctrl+Shift+E)")
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.dock_area.update(cx, |a, cx| {
-                                                    if !a.is_dock_open(DockPlacement::Left) {
-                                                        a.toggle_dock(DockPlacement::Left, w, cx);
-                                                    }
-                                                });
-                                                this.select_panel(&this.explorer.clone(), w, cx);
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_or_select_sidebar(
+                                                    LeftSidebarTab::Workspace,
+                                                    cx,
+                                                );
                                             })),
-                                    )
-                                    .child(
+                                    ))
+                                    .child(act_wrap(
+                                        srch_active,
                                         Button::new("act-srch")
                                             .small()
                                             .ghost()
                                             .icon(IconName::Search)
                                             .tooltip("Global Search (Ctrl+Shift+F)")
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.dock_area.update(cx, |a, cx| {
-                                                    if !a.is_dock_open(DockPlacement::Left) {
-                                                        a.toggle_dock(DockPlacement::Left, w, cx);
-                                                    }
-                                                });
-                                                this.select_panel(&this.search.clone(), w, cx);
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_or_select_sidebar(
+                                                    LeftSidebarTab::Search,
+                                                    cx,
+                                                );
                                             })),
-                                    )
+                                    ))
                                     .child(
+                                        div()
+                                            .my_1()
+                                            .w(px(22.0))
+                                            .h(px(1.0))
+                                            .bg(theme.border),
+                                    )
+                                    .child(act_wrap(
+                                        ed_active,
                                         Button::new("act-edit")
                                             .small()
                                             .ghost()
                                             .icon(IconName::Code)
                                             .tooltip("Editor")
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.select_panel(&this.editor.clone(), w, cx);
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.select_main(MainViewTab::Editor, cx);
                                             })),
-                                    )
-                                    .child(
+                                    ))
+                                    .child(act_wrap(
+                                        git_active,
                                         Button::new("act-git")
                                             .small()
                                             .ghost()
                                             .icon(IconName::GitBranch)
                                             .tooltip("Git & Review (Ctrl+Shift+G)")
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.select_panel(&this.git.clone(), w, cx);
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.select_main(MainViewTab::Git, cx);
                                             })),
-                                    )
-                                    .child(
+                                    ))
+                                    .child(act_wrap(
+                                        term_active,
                                         Button::new("act-term")
                                             .small()
                                             .ghost()
                                             .icon(IconName::SquareTerminal)
                                             .tooltip("Toggle Terminal (Ctrl+`)")
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.dock_area.update(cx, |a, cx| {
-                                                    a.toggle_dock(DockPlacement::Bottom, w, cx);
-                                                });
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.terminal_open = !this.terminal_open;
+                                                cx.notify();
                                             })),
-                                    )
-                                    .child(
+                                    ))
+                                    .child(act_wrap(
+                                        false,
                                         Button::new("act-qo")
                                             .small()
                                             .ghost()
@@ -1062,13 +1183,15 @@ impl Render for WorkbenchView {
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.open_overlay(ActiveOverlay::QuickOpen, w, cx);
                                             })),
-                                    ),
+                                    )),
                             )
                             .child(
                                 v_flex()
-                                    .gap_2()
+                                    .w_full()
+                                    .gap_1()
                                     .items_center()
-                                    .child(
+                                    .child(act_wrap(
+                                        false,
                                         Button::new("act-cmd")
                                             .small()
                                             .ghost()
@@ -1081,8 +1204,9 @@ impl Render for WorkbenchView {
                                                     cx,
                                                 );
                                             })),
-                                    )
-                                    .child(
+                                    ))
+                                    .child(act_wrap(
+                                        false,
                                         Button::new("act-theme")
                                             .small()
                                             .ghost()
@@ -1099,21 +1223,22 @@ impl Render for WorkbenchView {
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.toggle_theme(w, cx);
                                             })),
-                                    )
-                                    .child(
+                                    ))
+                                    .child(act_wrap(
+                                        set_active,
                                         Button::new("act-set")
                                             .small()
                                             .ghost()
                                             .icon(IconName::Settings)
                                             .tooltip("Settings & Keybindings (Ctrl+,)")
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.select_panel(&this.settings.clone(), w, cx);
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.select_main(MainViewTab::Settings, cx);
                                             })),
-                                    ),
+                                    )),
                             ),
                     )
-                    .child(div().flex_1().size_full().child(self.dock_area.clone())),
-            )
+                    .child(div().flex_1().size_full().overflow_hidden().child(content_area))
+            })
             .child(
                 // Compact Status Bar
                 h_flex()
@@ -1144,8 +1269,8 @@ impl Render for WorkbenchView {
                                     .xsmall()
                                     .ghost()
                                     .label(format!("⎇ {branch_badge}"))
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.select_panel(&this.git.clone(), w, cx);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.select_main(MainViewTab::Git, cx);
                                     })),
                             )
                             .child(div().text_color(theme.muted_foreground).child(status_msg)),
