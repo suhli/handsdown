@@ -214,8 +214,13 @@ impl TerminalPanel {
             cx.new(|cx| InputState::new(window, cx).placeholder("New tab name..."));
 
         let mut subs = Vec::new();
-        subs.push(cx.subscribe(&workbench, |this, _, ev, cx| {
-            if let WorkbenchEvent::RunCommandInTerminal { command, new_tab } = ev {
+        subs.push(cx.subscribe(&workbench, |this, _, ev, cx| match ev {
+            WorkbenchEvent::OpenTerminalAt { cwd, title, env } => {
+                let profile = this.profile_for_env(env, cx);
+                let cwd_str = cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+                this.spawn_tab_with(profile, cwd_str.as_deref(), Some(title.clone()), cx);
+            }
+            WorkbenchEvent::RunCommandInTerminal { command, new_tab } => {
                 if *new_tab || this.tabs.is_empty() {
                     this.spawn_new_tab(None, cx);
                 }
@@ -228,6 +233,7 @@ impl TerminalPanel {
                 }
                 cx.notify();
             }
+            _ => {}
         }));
 
         subs.push(cx.subscribe_in(&search_input, window, |this, input, ev, _, cx| {
@@ -358,20 +364,32 @@ impl TerminalPanel {
         })
     }
 
-    pub fn spawn_new_tab(&mut self, profile_override: Option<TerminalProfile>, cx: &mut Context<Self>) {
-        let profile = profile_override.unwrap_or_else(|| self.default_profile(cx));
-        let cwd = self
-            .workbench
-            .read(cx)
-            .primary_root()
-            .map(|p| p.to_string_lossy().to_string());
+    fn profile_for_env(&self, env: &hd_core::WorkspaceEnv, cx: &App) -> TerminalProfile {
+        let wb = self.workbench.read(cx);
+        if let hd_core::WorkspaceEnv::Wsl { distro, .. } = env {
+            if let Some(p) = wb.terminal_profiles.iter().find(|p| {
+                matches!(&p.kind, ShellKind::Wsl { distro: d } if d.eq_ignore_ascii_case(distro))
+            }) {
+                return p.clone();
+            }
+        }
+        self.default_profile(cx)
+    }
+
+    pub fn spawn_tab_with(
+        &mut self,
+        profile: TerminalProfile,
+        cwd: Option<&str>,
+        custom_title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let scrollback = self.workbench.read(cx).config.terminal.scrollback_lines;
-        match TerminalSession::spawn(profile, cwd.as_deref(), 100, 24, scrollback, None) {
+        match TerminalSession::spawn(profile, cwd, 100, 24, scrollback, None) {
             Ok(session) => {
                 self.tabs.push(TerminalTab {
                     panes: vec![TerminalPane {
                         session: Arc::new(session),
-                        custom_title: None,
+                        custom_title,
                         last_rendered_gen: 0,
                         dragging_selection: false,
                         geometry: Arc::new(Mutex::new(None)),
@@ -389,6 +407,16 @@ impl TerminalPanel {
             }
         }
         cx.notify();
+    }
+
+    pub fn spawn_new_tab(&mut self, profile_override: Option<TerminalProfile>, cx: &mut Context<Self>) {
+        let profile = profile_override.unwrap_or_else(|| self.default_profile(cx));
+        let cwd = self
+            .workbench
+            .read(cx)
+            .primary_root()
+            .map(|p| p.to_string_lossy().to_string());
+        self.spawn_tab_with(profile, cwd.as_deref(), None, cx);
     }
 
     pub fn split_active_tab(&mut self, layout: SplitLayout, cx: &mut Context<Self>) {

@@ -19,6 +19,7 @@ pub use path_conv::{
     wsl_to_windows_path,
 };
 pub use workspace::{
-    EditorTabState, GitPanelState, QuickCommand, WorkspaceEnv, WorkspaceGroup, WorkspaceRegistry,
-    WorkspaceState, WorkspaceTreeItem, is_generic_workspace_name, is_legacy_terminal_name,
+    EditorTabState, GitPanelState, QuickCommand, WorkspaceEnv, WorkspaceGroup, WorkspaceKind,
+    WorkspaceRegistry, WorkspaceState, WorkspaceTreeItem, is_generic_workspace_name,
+    is_legacy_terminal_name,
 };

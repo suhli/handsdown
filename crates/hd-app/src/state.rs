@@ -21,6 +21,12 @@ pub enum WorkbenchEvent {
         path: PathBuf,
         line: Option<usize>,
     },
+    OpenTerminalAt {
+        cwd: Option<PathBuf>,
+        title: String,
+        env: WorkspaceEnv,
+    },
+    OpenGitForWorkspace,
     RunCommandInTerminal {
         command: String,
         new_tab: bool,
@@ -164,12 +170,21 @@ impl WorkbenchModel {
         }
     }
 
-    /// Reads a directory lazily with bounded LRU caching (depth = 1).
-    pub fn read_dir_cached(&self, dir: &Path) -> anyhow::Result<Vec<DirEntryInfo>> {
+    /// Reads a directory lazily with bounded LRU caching (depth = 1) using the given env's backend.
+    pub fn read_dir_cached_in_env(
+        &self,
+        dir: &Path,
+        env: &WorkspaceEnv,
+    ) -> anyhow::Result<Vec<DirEntryInfo>> {
         if let Some(hit) = self.dir_cache.lock().get(&dir.to_path_buf()).cloned() {
             return Ok(hit);
         }
-        let entries = self.backend.read_dir(dir)?;
+        let entries = if env == self.backend.env() {
+            self.backend.read_dir(dir)?
+        } else {
+            let b = create_backend(env)?;
+            b.read_dir(dir)?
+        };
         let approx_bytes = entries.len() * 128 + 64;
         self.dir_cache
             .lock()
@@ -260,14 +275,8 @@ impl WorkbenchModel {
         }
     }
 
-    pub fn add_and_switch_workspace(&mut self, ws: WorkspaceState, cx: &mut Context<Self>) {
-        let id = self.registry.upsert(ws);
-        self.registry.active_workspace_id = None;
-        self.switch_workspace(id, cx);
-    }
-
-    /// Creates a new Workspace from paths chosen via the native OS Explorer folder picker
-    /// (also recognizing `\\wsl.localhost\<distro>\...` paths picked in Windows Explorer).
+    /// Creates one Directory Workspace per folder chosen via native OS Explorer folder picker
+    /// (each directory is its own Workspace; also recognizes `\\wsl.localhost\<distro>\...`).
     pub fn create_workspace_from_paths(
         &mut self,
         paths: Vec<PathBuf>,
@@ -277,108 +286,83 @@ impl WorkbenchModel {
         if paths.is_empty() {
             return;
         }
-        let first_raw = paths[0].to_string_lossy().to_string();
-        let (env, roots, name) = if let Some(unc) = hd_core::parse_wsl_unc(&first_raw) {
-            let mut linux_roots = Vec::new();
-            for p in &paths {
-                let s = p.to_string_lossy();
-                if let Some(u) = hd_core::parse_wsl_unc(&s) {
-                    linux_roots.push(PathBuf::from(u.linux_path));
-                }
-            }
-            let n = PathBuf::from(&unc.linux_path)
-                .file_name()
-                .and_then(|f| f.to_str())
-                .unwrap_or("WSL Workspace")
-                .to_string();
-            (
-                WorkspaceEnv::Wsl {
-                    distro: unc.distro,
-                    automount_root: "/mnt".into(),
-                },
-                linux_roots,
-                n,
-            )
-        } else {
-            let mut abs_roots = Vec::new();
-            for p in paths {
-                abs_roots.push(std::fs::canonicalize(&p).unwrap_or(p));
-            }
-            let n = abs_roots[0]
-                .file_name()
-                .and_then(|f| f.to_str())
-                .unwrap_or("Workspace")
-                .to_string();
-            (WorkspaceEnv::Local, abs_roots, n)
-        };
+        let mut last_id = None;
+        for p in paths {
+            let raw = p.to_string_lossy().to_string();
+            let (env, root) = if let Some(unc) = hd_core::parse_wsl_unc(&raw) {
+                (
+                    WorkspaceEnv::Wsl {
+                        distro: unc.distro,
+                        automount_root: "/mnt".into(),
+                    },
+                    PathBuf::from(unc.linux_path),
+                )
+            } else {
+                (WorkspaceEnv::Local, std::fs::canonicalize(&p).unwrap_or(p))
+            };
 
-        let mut ws = WorkspaceState::new(name, roots, env);
+            if let Some(existing) = self
+                .registry
+                .workspaces
+                .iter_mut()
+                .find(|w| w.primary_root() == Some(&root) && w.env == env)
+            {
+                if group_id.is_some() {
+                    existing.group_id = group_id;
+                }
+                last_id = Some(existing.id);
+                continue;
+            }
+
+            let mut ws = WorkspaceState::new_directory(root, env);
+            ws.group_id = group_id;
+            last_id = Some(self.registry.upsert(ws));
+        }
+
+        if let Some(id) = last_id {
+            self.registry.active_workspace_id = None;
+            self.switch_workspace(id, cx);
+        }
+    }
+
+    pub fn create_terminal_workspace(
+        &mut self,
+        name: String,
+        env: WorkspaceEnv,
+        group_id: Option<uuid::Uuid>,
+        cx: &mut Context<Self>,
+    ) -> uuid::Uuid {
+        let mut ws = WorkspaceState::new_terminal(name, env);
         ws.group_id = group_id;
-        self.add_and_switch_workspace(ws, cx);
+        let id = self.registry.upsert(ws);
+        let _ = self.registry.save_to(&self.registry_path);
+        cx.emit(WorkbenchEvent::WorkspaceChanged);
+        cx.notify();
+        id
     }
 
-    pub fn add_roots_to_active_workspace(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if paths.is_empty() {
-            return;
-        }
-        let mut added = 0usize;
-        if let Some(ws) = self.registry.active_mut() {
-            let was_empty = ws.roots.is_empty();
-            for p in paths {
-                let raw = p.to_string_lossy().to_string();
-                let target = if let WorkspaceEnv::Wsl { ref distro, .. } = ws.env {
-                    if let Some(unc) = hd_core::parse_wsl_unc(&raw) {
-                        if unc.distro.eq_ignore_ascii_case(distro) {
-                            PathBuf::from(unc.linux_path)
-                        } else {
-                            p
-                        }
-                    } else {
-                        p
-                    }
-                } else {
-                    std::fs::canonicalize(&p).unwrap_or(p)
-                };
-                if ws.add_root(target) {
-                    added += 1;
-                }
-            }
-            if added > 0 && (was_empty || hd_core::is_generic_workspace_name(&ws.name)) {
-                if let Some(folder_name) = ws
-                    .primary_root()
-                    .and_then(|r| r.file_name())
-                    .and_then(|n| n.to_str())
-                {
-                    ws.name = folder_name.to_string();
-                }
-            }
-        }
-        if added > 0 {
-            self.dir_cache.lock().clear();
-            self.quick_open_cache.lock().invalidate();
-            self.start_watcher();
+    pub fn remove_workspace(&mut self, id: uuid::Uuid, cx: &mut Context<Self>) {
+        if self.registry.remove_workspace(id) {
             let _ = self.registry.save_to(&self.registry_path);
-            self.status_message = format!("Added {added} folder(s) to Workspace");
+            self.status_message = "Removed Workspace".into();
             cx.emit(WorkbenchEvent::WorkspaceChanged);
             cx.notify();
         }
     }
 
-    pub fn remove_root_from_active_workspace(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let removed = self
-            .registry
-            .active_mut()
-            .map(|ws| ws.remove_root(path))
-            .unwrap_or(false);
-        if removed {
-            self.dir_cache.lock().clear();
-            self.quick_open_cache.lock().invalidate();
-            self.start_watcher();
-            let _ = self.registry.save_to(&self.registry_path);
-            self.status_message = format!("Removed folder {}", path.display());
-            cx.emit(WorkbenchEvent::WorkspaceChanged);
-            cx.notify();
-        }
+    pub fn open_terminal_for(
+        &mut self,
+        cwd: Option<PathBuf>,
+        title: String,
+        env: WorkspaceEnv,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(WorkbenchEvent::OpenTerminalAt { cwd, title, env });
+    }
+
+    pub fn open_git_for_workspace(&mut self, workspace_id: uuid::Uuid, cx: &mut Context<Self>) {
+        self.switch_workspace(workspace_id, cx);
+        cx.emit(WorkbenchEvent::OpenGitForWorkspace);
     }
 
     pub fn create_workspace_group(

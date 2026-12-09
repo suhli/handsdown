@@ -5,15 +5,16 @@ use crate::panels::git::GitPanel;
 use crate::panels::search::SearchPanel;
 use crate::panels::settings::SettingsPanel;
 use crate::panels::terminal::TerminalPanel;
-use crate::state::WorkbenchModel;
+use crate::state::{WorkbenchEvent, WorkbenchModel};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{DockArea, DockLayout, DockPlacement, DockSkin, panel_handle};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hd_core::{CancelToken, ThemePreference, WorkspaceEnv, WorkspaceState, WorkspaceTreeItem};
+use hd_core::{CancelToken, ThemePreference, WorkspaceEnv, WorkspaceTreeItem};
 use hd_search::QuickOpenCandidate;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -99,6 +100,20 @@ impl WorkbenchView {
         let overlay_input = cx.new(|cx| InputState::new(window, cx).placeholder("Type to search..."));
 
         let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(&workbench, window, |this, _, ev, window, cx| match ev {
+            WorkbenchEvent::OpenTerminalAt { .. } => {
+                this.dock_area.update(cx, |area, cx| {
+                    if !area.is_dock_open(DockPlacement::Bottom) {
+                        area.toggle_dock(DockPlacement::Bottom, window, cx);
+                    }
+                });
+            }
+            WorkbenchEvent::OpenGitForWorkspace => {
+                this.select_panel(&this.git.clone(), window, cx);
+                this.git.update(cx, |g, cx| g.refresh_all(cx));
+            }
+            _ => {}
+        }));
         subs.push(cx.subscribe_in(&overlay_input, window, |this, input, ev, window, cx| {
             match ev {
                 InputEvent::Change => {
@@ -410,12 +425,12 @@ impl WorkbenchView {
                             Some(all_group_ids[0].0)
                         };
                         let has_groups = !all_group_ids.is_empty();
-                        let dir_badge = if workspace.roots.is_empty() {
-                            "0 dirs".to_string()
-                        } else if workspace.roots.len() == 1 {
-                            "1 dir".to_string()
+                        let is_term = workspace.is_terminal();
+                        let type_badge = if is_term { "Terminal" } else { "Dir" };
+                        let ws_icon = if is_term {
+                            IconName::Terminal
                         } else {
-                            format!("{} dirs", workspace.roots.len())
+                            IconName::Folder
                         };
                         let env_text = match &workspace.env {
                             WorkspaceEnv::Local => "Local".to_string(),
@@ -463,6 +478,7 @@ impl WorkbenchView {
                                                 });
                                             })),
                                     )
+                                    .child(Icon::new(ws_icon).xsmall().text_color(theme.muted_foreground))
                                     .child(div().text_xs().truncate().child(workspace.name)),
                             )
                             .child(
@@ -473,7 +489,7 @@ impl WorkbenchView {
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child(format!("{dir_badge} • {env_text}")),
+                                            .child(format!("{type_badge} • {env_text}")),
                                     )
                                     .when(has_groups, |h| {
                                         h.child(
@@ -705,8 +721,8 @@ impl WorkbenchView {
                                 Button::new("ws-add-explorer")
                                     .xsmall()
                                     .primary()
-                                    .label("+ Workspace (Explorer)")
-                                    .tooltip("Open OS File Explorer to select folder(s) for a new Workspace")
+                                    .label("+ Directory (Explorer)")
+                                    .tooltip("Open OS File Explorer to add Directory Workspace(s)")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.pick_workspace_via_explorer(target_parent, cx);
                                     })),
@@ -715,8 +731,8 @@ impl WorkbenchView {
                                 Button::new("ws-add-blank")
                                     .xsmall()
                                     .outline()
-                                    .label("+ New Workspace")
-                                    .tooltip("Create a new Workspace (add folders & terminals anytime)")
+                                    .label("+ Terminal")
+                                    .tooltip("Create a new Terminal Workspace")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let typed = this
                                             .overlay_input
@@ -726,20 +742,22 @@ impl WorkbenchView {
                                             .to_string();
                                         let name = if typed.is_empty() {
                                             format!(
-                                                "Workspace {}",
+                                                "Terminal {}",
                                                 this.workbench.read(cx).registry.workspaces.len() + 1
                                             )
                                         } else {
                                             typed
                                         };
-                                        let mut ws =
-                                            WorkspaceState::new_empty(name, WorkspaceEnv::Local);
-                                        ws.group_id = target_parent;
                                         this.overlay_input
                                             .update(cx, |i, cx| i.set_value("", window, cx));
                                         this.overlay = ActiveOverlay::None;
                                         this.workbench.update(cx, |wb, cx| {
-                                            wb.add_and_switch_workspace(ws, cx);
+                                            wb.create_terminal_workspace(
+                                                name,
+                                                WorkspaceEnv::Local,
+                                                target_parent,
+                                                cx,
+                                            );
                                         });
                                         cx.notify();
                                     })),
@@ -945,9 +963,9 @@ impl Render for WorkbenchView {
                     .size_full()
                     .overflow_hidden()
                     .child(
-                        // Compact Activity Bar
+                        // Compact Icon-Only Activity Bar (hover tooltips show full names)
                         v_flex()
-                            .w(px(44.0))
+                            .w(px(42.0))
                             .h_full()
                             .py_2()
                             .gap_2()
@@ -961,30 +979,40 @@ impl Render for WorkbenchView {
                                     .gap_2()
                                     .items_center()
                                     .child(
-                                        Button::new("act-exp")
-                                            .xsmall()
+                                        Button::new("act-ws")
+                                            .small()
                                             .ghost()
-                                            .label("Files")
-                                            .tooltip("Explorer (Ctrl+Shift+E)")
+                                            .icon(IconName::Folders)
+                                            .tooltip("Workspace (Ctrl+Shift+E)")
                                             .on_click(cx.listener(|this, _, w, cx| {
+                                                this.dock_area.update(cx, |a, cx| {
+                                                    if !a.is_dock_open(DockPlacement::Left) {
+                                                        a.toggle_dock(DockPlacement::Left, w, cx);
+                                                    }
+                                                });
                                                 this.select_panel(&this.explorer.clone(), w, cx);
                                             })),
                                     )
                                     .child(
                                         Button::new("act-srch")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
-                                            .label("Find")
+                                            .icon(IconName::Search)
                                             .tooltip("Global Search (Ctrl+Shift+F)")
                                             .on_click(cx.listener(|this, _, w, cx| {
+                                                this.dock_area.update(cx, |a, cx| {
+                                                    if !a.is_dock_open(DockPlacement::Left) {
+                                                        a.toggle_dock(DockPlacement::Left, w, cx);
+                                                    }
+                                                });
                                                 this.select_panel(&this.search.clone(), w, cx);
                                             })),
                                     )
                                     .child(
                                         Button::new("act-edit")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
-                                            .label("Code")
+                                            .icon(IconName::Code)
                                             .tooltip("Editor")
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.select_panel(&this.editor.clone(), w, cx);
@@ -992,19 +1020,19 @@ impl Render for WorkbenchView {
                                     )
                                     .child(
                                         Button::new("act-git")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
-                                            .label("Git")
-                                            .tooltip("Git & Agent Review (Ctrl+Shift+G)")
+                                            .icon(IconName::GitBranch)
+                                            .tooltip("Git & Review (Ctrl+Shift+G)")
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.select_panel(&this.git.clone(), w, cx);
                                             })),
                                     )
                                     .child(
                                         Button::new("act-term")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
-                                            .label(">_")
+                                            .icon(IconName::SquareTerminal)
                                             .tooltip("Toggle Terminal (Ctrl+`)")
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.dock_area.update(cx, |a, cx| {
@@ -1014,9 +1042,9 @@ impl Render for WorkbenchView {
                                     )
                                     .child(
                                         Button::new("act-qo")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
-                                            .label("Open")
+                                            .icon(IconName::FileSearch)
                                             .tooltip("Quick Open (Ctrl+P)")
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.open_overlay(ActiveOverlay::QuickOpen, w, cx);
@@ -1029,9 +1057,9 @@ impl Render for WorkbenchView {
                                     .items_center()
                                     .child(
                                         Button::new("act-cmd")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
-                                            .label("Cmd")
+                                            .icon(IconName::Command)
                                             .tooltip("Command Palette (Ctrl+Shift+P)")
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.open_overlay(
@@ -1043,15 +1071,15 @@ impl Render for WorkbenchView {
                                     )
                                     .child(
                                         Button::new("act-theme")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
-                                            .label(
+                                            .icon(
                                                 if self.workbench.read(cx).config.appearance.theme
                                                     == ThemePreference::Dark
                                                 {
-                                                    "☀"
+                                                    IconName::Sun
                                                 } else {
-                                                    "☾"
+                                                    IconName::Moon
                                                 },
                                             )
                                             .tooltip("Switch Light / Dark Theme")
@@ -1061,9 +1089,9 @@ impl Render for WorkbenchView {
                                     )
                                     .child(
                                         Button::new("act-set")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
-                                            .label("⚙")
+                                            .icon(IconName::Settings)
                                             .tooltip("Settings & Keybindings (Ctrl+,)")
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.select_panel(&this.settings.clone(), w, cx);

@@ -72,12 +72,22 @@ pub struct WorkspaceGroup {
     pub collapsed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    #[default]
+    Directory,
+    Terminal,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceState {
     pub id: Uuid,
     pub name: String,
-    /// Project directories belonging to this Workspace (0, 1, or multiple).
-    /// Every Workspace contains its own directories + terminals + editor tabs + Git state.
+    /// Whether this Workspace represents a Directory or a Terminal.
+    #[serde(default)]
+    pub kind: WorkspaceKind,
+    /// Directory path(s) when `kind == WorkspaceKind::Directory` (normally 1 directory per Workspace).
     pub roots: Vec<PathBuf>,
     pub env: WorkspaceEnv,
     /// Optional logical WorkspaceGroup membership (non-physical).
@@ -106,9 +116,15 @@ const MAX_RECENT_FILES: usize = 50;
 
 impl WorkspaceState {
     pub fn new(name: impl Into<String>, roots: Vec<PathBuf>, env: WorkspaceEnv) -> Self {
+        let kind = if roots.is_empty() {
+            WorkspaceKind::Terminal
+        } else {
+            WorkspaceKind::Directory
+        };
         Self {
             id: Uuid::new_v4(),
             name: name.into(),
+            kind,
             roots,
             env,
             group_id: None,
@@ -124,16 +140,34 @@ impl WorkspaceState {
         }
     }
 
+    pub fn new_directory(path: PathBuf, env: WorkspaceEnv) -> Self {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        Self::new(name, vec![path], env)
+    }
+
     pub fn new_local(name: impl Into<String>, roots: Vec<PathBuf>) -> Self {
         Self::new(name, roots, WorkspaceEnv::Local)
     }
 
-    pub fn new_empty(name: impl Into<String>, env: WorkspaceEnv) -> Self {
+    pub fn new_terminal(name: impl Into<String>, env: WorkspaceEnv) -> Self {
         Self::new(name, Vec::new(), env)
     }
 
+    pub fn new_empty(name: impl Into<String>, env: WorkspaceEnv) -> Self {
+        Self::new_terminal(name, env)
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.kind == WorkspaceKind::Terminal || self.roots.is_empty()
+    }
+
     pub fn has_directories(&self) -> bool {
-        !self.roots.is_empty()
+        self.kind == WorkspaceKind::Directory && !self.roots.is_empty()
     }
 
     pub fn add_root(&mut self, path: PathBuf) -> bool {
@@ -141,6 +175,7 @@ impl WorkspaceState {
             return false;
         }
         self.roots.push(path);
+        self.kind = WorkspaceKind::Directory;
         true
     }
 
@@ -198,16 +233,25 @@ impl WorkspaceRegistry {
         }
         let raw = fs::read_to_string(path)?;
         let mut reg: Self = serde_json::from_str(&raw)?;
-        // Migrate any legacy "Terminal Workspace" / "Terminal Only" names from earlier builds
+        // Migrate legacy names and infer WorkspaceKind accurately from roots
         let mut migrated = false;
         for ws in &mut reg.workspaces {
+            let inferred = if ws.roots.is_empty() {
+                WorkspaceKind::Terminal
+            } else {
+                WorkspaceKind::Directory
+            };
+            if ws.kind != inferred {
+                ws.kind = inferred;
+                migrated = true;
+            }
             if is_legacy_terminal_name(&ws.name) {
                 ws.name = ws
                     .primary_root()
                     .and_then(|p| p.file_name())
                     .and_then(|n| n.to_str())
                     .map(|s| s.to_string())
-                    .unwrap_or_else(|| "Workspace".to_string());
+                    .unwrap_or_else(|| "Terminal".to_string());
                 migrated = true;
             }
         }
@@ -275,6 +319,15 @@ impl WorkspaceRegistry {
         } else {
             false
         }
+    }
+
+    pub fn remove_workspace(&mut self, id: Uuid) -> bool {
+        let before = self.workspaces.len();
+        self.workspaces.retain(|w| w.id != id);
+        if self.active_workspace_id == Some(id) {
+            self.active_workspace_id = self.workspaces.first().map(|w| w.id);
+        }
+        self.workspaces.len() != before
     }
 
     /// Creates a new logical Workspace Group, optionally nested under `parent_group_id`.
@@ -596,5 +649,48 @@ mod tests {
         assert_eq!(ws.roots.len(), 2);
         assert!(ws.remove_root(Path::new("C:/proj/a")));
         assert_eq!(ws.roots.len(), 1);
+    }
+
+    #[test]
+    fn directory_and_terminal_workspaces_separate_and_remove_cleanly() {
+        let mut reg = WorkspaceRegistry::default();
+        let g = reg.create_group("Services", None).unwrap();
+        let mut dir_ws = WorkspaceState::new_directory(
+            PathBuf::from("C:/repos/handsdown"),
+            WorkspaceEnv::Local,
+        );
+        assert_eq!(dir_ws.name, "handsdown");
+        dir_ws.group_id = Some(g);
+        let mut term_ws = WorkspaceState::new_terminal("ops-shell", WorkspaceEnv::Local);
+        term_ws.group_id = Some(g);
+
+        assert!(!dir_ws.is_terminal());
+        assert!(dir_ws.has_directories());
+        assert!(term_ws.is_terminal());
+        assert!(!term_ws.has_directories());
+
+        let dir_id = reg.upsert(dir_ws);
+        let term_id = reg.upsert(term_ws);
+
+        let dirs_only = reg.flatten_tree("", Some(true));
+        assert_eq!(
+            dirs_only
+                .iter()
+                .filter(|i| matches!(i, WorkspaceTreeItem::Workspace { .. }))
+                .count(),
+            1
+        );
+        let terms_only = reg.flatten_tree("", Some(false));
+        assert_eq!(
+            terms_only
+                .iter()
+                .filter(|i| matches!(i, WorkspaceTreeItem::Workspace { .. }))
+                .count(),
+            1
+        );
+
+        assert!(reg.remove_workspace(term_id));
+        assert_eq!(reg.workspaces.len(), 1);
+        assert_eq!(reg.active_workspace_id, Some(dir_id));
     }
 }
