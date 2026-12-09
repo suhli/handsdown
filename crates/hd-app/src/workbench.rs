@@ -157,7 +157,7 @@ impl WorkbenchView {
                 .await;
             let _ = wb_bg.update(cx, |wb, cx| {
                 wb.merge_discovered_wsl_profiles(wsl_profiles, cx);
-                wb.start_watcher();
+                wb.start_watcher_async(cx);
             });
             let _ = git_bg.update(cx, |g, cx| {
                 g.refresh_status_only(cx);

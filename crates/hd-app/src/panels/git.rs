@@ -1,3 +1,4 @@
+use crate::perf_log::PerfSpan;
 use crate::state::{WorkbenchEvent, WorkbenchModel};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
@@ -77,6 +78,11 @@ pub struct GitPanel {
     conflict_choices: Vec<Option<ConflictChoice>>,
     pending_confirm: Option<PendingDestructive>,
     banner: Option<String>,
+    generation: u64,
+    loading_graph: bool,
+    dirty_log: bool,
+    dirty_review: bool,
+    dirty_tools: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -127,7 +133,10 @@ impl GitPanel {
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&workbench, |this, _, ev, cx| match ev {
-            WorkbenchEvent::WorkspaceChanged | WorkbenchEvent::GitRefreshRequested => {
+            WorkbenchEvent::WorkspaceChanged => {
+                this.on_workspace_changed(cx);
+            }
+            WorkbenchEvent::GitRefreshRequested => {
                 this.refresh_all(cx);
             }
             WorkbenchEvent::FsChanged(batch) => {
@@ -186,6 +195,11 @@ impl GitPanel {
             conflict_choices: Vec::new(),
             pending_confirm: None,
             banner: None,
+            generation: 0,
+            loading_graph: false,
+            dirty_log: true,
+            dirty_review: true,
+            dirty_tools: true,
             _subscriptions: subs,
         }
     }
@@ -212,25 +226,108 @@ impl GitPanel {
         hd_core::AppConfig::data_dir().join("shelves")
     }
 
-    pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+    /// Called on WorkspaceChanged: resets stale repo views in O(1) without running heavy
+    /// git log / stash / worktree / review commands until those tabs are actually viewed.
+    fn on_workspace_changed(&mut self, cx: &mut Context<Self>) {
+        let _span = PerfSpan::ui("git.on_workspace_changed");
+        self.generation = self.generation.wrapping_add(1);
+        self.status = RepoStatus::default();
+        self.selected_file = None;
+        self.active_diff = None;
+        self.selected_hunk_lines.clear();
+        self.file_blame = None;
+        self.file_history = None;
+        self.branches.clear();
+        self.tags.clear();
+        self.graph_state = GraphLayoutState::new();
+        self.graph_rows.clear();
+        self.selected_commit = None;
+        self.review_files.clear();
+        self.stashes.clear();
+        self.worktrees.clear();
+        self.submodules.clear();
+        self.reflog_entries.clear();
+        self.rebase_plan.clear();
+        self.loading_graph = false;
+        self.dirty_log = true;
+        self.dirty_review = true;
+        self.dirty_tools = true;
+        // Only run lightweight async status (branch badge) immediately; other tabs load lazily
         self.refresh_status_only(cx);
-        self.reload_log_from_start(cx);
-        self.refresh_review(cx);
-        self.refresh_tools(cx);
+        cx.notify();
+    }
+
+    pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        let _span = PerfSpan::ui("git.refresh_all");
+        self.dirty_log = true;
+        self.dirty_review = true;
+        self.dirty_tools = true;
+        self.refresh_status_only(cx);
+        match self.sub_tab {
+            GitSubTab::LogGraph => self.reload_log_from_start(cx),
+            GitSubTab::Review => self.refresh_review(cx),
+            GitSubTab::Tools => self.refresh_tools(cx),
+            _ => {}
+        }
+    }
+
+    fn run_git_action<F>(&mut self, op: &'static str, work: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce(GitRepo) -> anyhow::Result<String> + Send + 'static,
+    {
+        let Some(repo) = self.repo(cx) else { return };
+        let epoch = self.generation;
+        self.banner = Some(format!("Running {op}…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg(op, repo.root().display().to_string());
+                    if !repo.is_valid_repo() {
+                        anyhow::bail!("Not a Git repository");
+                    }
+                    work(repo)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                match res {
+                    Ok(msg) => {
+                        this.banner = Some(msg);
+                        this.refresh_all(cx);
+                    }
+                    Err(err) => {
+                        this.banner = Some(format!("{err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn refresh_status_only(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.repo(cx) else {
             self.status = RepoStatus::default();
             self.active_diff = None;
+            self.branches.clear();
+            self.tags.clear();
             cx.notify();
             return;
         };
+        let epoch = self.generation;
         let selected = self.selected_file.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let _span = PerfSpan::bg("git.status", repo.root().display().to_string());
+                    if !repo.is_valid_repo() {
+                        return Ok::<_, anyhow::Error>(None);
+                    }
                     let st = repo.status()?;
                     let diff = if let Some((ref p, staged)) = selected {
                         repo.diff_working_tree(Some(p), staged)
@@ -241,18 +338,27 @@ impl GitPanel {
                     };
                     let branches = repo.list_branches().unwrap_or_default();
                     let tags = repo.list_tags().unwrap_or_default();
-                    Ok::<_, anyhow::Error>((st, diff, branches, tags))
+                    Ok(Some((st, diff, branches, tags)))
                 })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
                 match res {
-                    Ok((st, diff, branches, tags)) => {
+                    Ok(Some((st, diff, branches, tags))) => {
                         this.status = st;
                         this.active_diff = diff;
                         this.selected_hunk_lines.clear();
                         this.branches = branches;
                         this.tags = tags;
+                    }
+                    Ok(None) => {
+                        this.status = RepoStatus::default();
+                        this.active_diff = None;
+                        this.branches.clear();
+                        this.tags.clear();
                     }
                     Err(err) => {
                         this.banner = Some(format!("Git status error: {err}"));
@@ -267,11 +373,16 @@ impl GitPanel {
     pub fn reload_log_from_start(&mut self, cx: &mut Context<Self>) {
         self.graph_state = GraphLayoutState::new();
         self.graph_rows.clear();
+        self.dirty_log = false;
         self.load_more_log(cx);
     }
 
     pub fn load_more_log(&mut self, cx: &mut Context<Self>) {
+        if self.loading_graph {
+            return;
+        }
         let Some(repo) = self.repo(cx) else { return };
+        let epoch = self.generation;
         let skip = self.graph_rows.len();
         let page_size = self.workbench.read(cx).config.git.log_page_size;
         let query = self.log_filter_input.read(cx).value().trim().to_string();
@@ -280,16 +391,30 @@ impl GitPanel {
             ..Default::default()
         };
         let mut gstate = self.graph_state.clone();
+        self.loading_graph = true;
+        self.dirty_log = false;
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let _span = PerfSpan::bg(
+                        "git.log_page",
+                        format!("skip={skip} page={page_size}"),
+                    );
+                    if !repo.is_valid_repo() {
+                        return Ok::<_, anyhow::Error>((Vec::new(), gstate));
+                    }
                     let rows = repo.fetch_log_page(&filter, skip, page_size, &mut gstate)?;
-                    Ok::<_, anyhow::Error>((rows, gstate))
+                    Ok((rows, gstate))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                this.loading_graph = false;
                 match res {
                     Ok((rows, next_state)) => {
                         this.graph_rows.extend(rows);
@@ -305,32 +430,76 @@ impl GitPanel {
         .detach();
     }
 
+    fn load_commit_details(&mut self, oid: String, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo(cx) else { return };
+        let epoch = self.generation;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("git.commit_details", oid.clone());
+                    repo.commit_details(&oid)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                match res {
+                    Ok(details) => {
+                        this.selected_commit = Some(details);
+                    }
+                    Err(err) => {
+                        this.banner = Some(format!("Commit details error: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn select_file_diff(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
         self.selected_file = Some((path.clone(), staged));
         self.selected_hunk_lines.clear();
         self.file_blame = None;
         self.file_history = None;
         let Some(repo) = self.repo(cx) else { return };
-        match repo.diff_working_tree(Some(&path), staged) {
-            Ok(mut diffs) => {
-                if let Some(d) = diffs.pop() {
-                    self.active_diff = Some(d);
-                } else {
-                    let full = repo.root().join(&path);
-                    let text = repo
-                        .backend()
-                        .read_file(&full)
-                        .ok()
-                        .and_then(|b| String::from_utf8(b).ok())
-                        .unwrap_or_default();
-                    self.active_diff = Some(hd_git::compute_text_diff(&path, "", &text));
-                }
-            }
-            Err(err) => {
-                self.banner = Some(format!("Diff error: {err}"));
-            }
-        }
+        let epoch = self.generation;
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("git.diff_file", path.clone());
+                    let mut diffs = repo.diff_working_tree(Some(&path), staged)?;
+                    if let Some(d) = diffs.pop() {
+                        Ok::<_, anyhow::Error>(d)
+                    } else {
+                        let full = repo.root().join(&path);
+                        let text = repo
+                            .backend()
+                            .read_file(&full)
+                            .ok()
+                            .and_then(|b| String::from_utf8(b).ok())
+                            .unwrap_or_default();
+                        Ok(hd_git::compute_text_diff(&path, "", &text))
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                match res {
+                    Ok(diff) => this.active_diff = Some(diff),
+                    Err(err) => this.banner = Some(format!("Diff error: {err}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn load_blame_for_selected(&mut self, cx: &mut Context<Self>) {
@@ -338,16 +507,33 @@ impl GitPanel {
             return;
         };
         let Some(repo) = self.repo(cx) else { return };
-        match repo.blame_file(&path) {
-            Ok(lines) => {
-                self.file_blame = Some((path, lines));
-                self.file_history = None;
-            }
-            Err(err) => {
-                self.banner = Some(format!("Blame failed: {err}"));
-            }
-        }
-        cx.notify();
+        let epoch = self.generation;
+        cx.spawn(async move |this, cx| {
+            let p_bg = path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("git.blame", p_bg.clone());
+                    repo.blame_file(&p_bg)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                match res {
+                    Ok(lines) => {
+                        this.file_blame = Some((path, lines));
+                        this.file_history = None;
+                    }
+                    Err(err) => {
+                        this.banner = Some(format!("Blame failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn load_history_for_selected(&mut self, cx: &mut Context<Self>) {
@@ -355,131 +541,256 @@ impl GitPanel {
             return;
         };
         let Some(repo) = self.repo(cx) else { return };
-        let filter = LogFilter {
-            path: Some(path.clone()),
-            ..Default::default()
-        };
-        let mut gs = GraphLayoutState::new();
-        match repo.fetch_log_page(&filter, 0, 50, &mut gs) {
-            Ok(rows) => {
-                self.file_history = Some((path, rows));
-                self.file_blame = None;
-            }
-            Err(err) => {
-                self.banner = Some(format!("File history failed: {err}"));
-            }
-        }
-        cx.notify();
+        let epoch = self.generation;
+        cx.spawn(async move |this, cx| {
+            let p_bg = path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("git.file_history", p_bg.clone());
+                    let filter = LogFilter {
+                        path: Some(p_bg),
+                        ..Default::default()
+                    };
+                    let mut gs = GraphLayoutState::new();
+                    repo.fetch_log_page(&filter, 0, 50, &mut gs)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                match res {
+                    Ok(rows) => {
+                        this.file_history = Some((path, rows));
+                        this.file_blame = None;
+                    }
+                    Err(err) => {
+                        this.banner = Some(format!("File history failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn perform_commit(&mut self, push_after: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = self.repo(cx) else { return };
+        let epoch = self.generation;
         let msg = self.commit_msg_input.read(cx).value().to_string();
-        match repo.commit(&msg, self.amend, push_after) {
-            Ok(res) => {
-                self.banner = Some(format!(
-                    "Committed {} {}",
-                    res.oid.unwrap_or_default(),
-                    if res.pushed { "and pushed" } else { "" }
-                ));
-                self.commit_msg_input.update(cx, |inp, cx| {
-                    inp.set_value("", window, cx);
-                });
-                self.amend = false;
-                self.refresh_all(cx);
-            }
-            Err(err) => {
-                self.banner = Some(format!("{err}"));
-                cx.notify();
-            }
-        }
+        let amend = self.amend;
+        self.banner = Some(if push_after {
+            "Committing & pushing…".into()
+        } else {
+            "Committing…".into()
+        });
+        cx.notify();
+        let commit_input = self.commit_msg_input.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("git.commit", if push_after { "push" } else { "local" });
+                    repo.commit(&msg, amend, push_after)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                match res {
+                    Ok(res) => {
+                        this.banner = Some(format!(
+                            "Committed {} {}",
+                            res.oid.unwrap_or_default(),
+                            if res.pushed { "and pushed" } else { "" }
+                        ));
+                        commit_input.update(cx, |inp, cx| {
+                            inp.set_value("", window, cx);
+                        });
+                        this.amend = false;
+                        this.refresh_all(cx);
+                    }
+                    Err(err) => {
+                        this.banner = Some(format!("{err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn execute_confirmed_destructive(&mut self, cx: &mut Context<Self>) {
         let Some(pending) = self.pending_confirm.take() else {
             return;
         };
-        let Some(repo) = self.repo(cx) else { return };
-        let res = match pending {
-            PendingDestructive::RevertFile(p) => repo
-                .revert_worktree_files(&[p.as_str()])
-                .map(|_| format!("Reverted {p}")),
-            PendingDestructive::ResetHard(oid) => repo
-                .reset(&oid, ResetMode::Hard)
-                .map(|_| format!("Reset --hard to {oid}")),
-            PendingDestructive::ForceDeleteBranch(br) => repo
-                .delete_branch(&br, true)
-                .map(|_| format!("Force-deleted branch {br}")),
-        };
-        match res {
-            Ok(msg) => {
-                self.banner = Some(msg);
-                self.refresh_all(cx);
-            }
-            Err(err) => {
-                self.banner = Some(format!("{err}"));
-                cx.notify();
-            }
-        }
+        self.run_git_action(
+            "git.destructive",
+            move |repo| match pending {
+                PendingDestructive::RevertFile(p) => repo
+                    .revert_worktree_files(&[p.as_str()])
+                    .map(|_| format!("Reverted {p}")),
+                PendingDestructive::ResetHard(oid) => repo
+                    .reset(&oid, ResetMode::Hard)
+                    .map(|_| format!("Reset --hard to {oid}")),
+                PendingDestructive::ForceDeleteBranch(br) => repo
+                    .delete_branch(&br, true)
+                    .map(|_| format!("Force-deleted branch {br}")),
+            },
+            cx,
+        );
     }
 
     pub fn create_review_baseline(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.repo(cx) else { return };
-        match ReviewSession::capture_baseline(&repo, "Agent Review Baseline") {
-            Ok(baseline) => {
-                self.workbench.update(cx, |wb, _| {
-                    wb.review_session.set_baseline(baseline);
-                });
-                self.banner =
-                    Some("Created Review Baseline (HEAD + working tree captured safely)".into());
-                self.sub_tab = GitSubTab::Review;
-                self.refresh_review(cx);
-            }
-            Err(err) => {
-                self.banner = Some(format!("Baseline error: {err}"));
-                cx.notify();
-            }
-        }
+        let epoch = self.generation;
+        self.banner = Some("Capturing Review Baseline…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("git.capture_baseline", repo.root().display().to_string());
+                    ReviewSession::capture_baseline(&repo, "Agent Review Baseline")
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                match res {
+                    Ok(baseline) => {
+                        this.workbench.update(cx, |wb, _| {
+                            wb.review_session.set_baseline(baseline);
+                        });
+                        this.banner = Some(
+                            "Created Review Baseline (HEAD + working tree captured safely)".into(),
+                        );
+                        this.sub_tab = GitSubTab::Review;
+                        this.refresh_review(cx);
+                    }
+                    Err(err) => {
+                        this.banner = Some(format!("Baseline error: {err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh_review(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.repo(cx) else { return };
-        let res = self.workbench.update(cx, |wb, _| {
-            wb.review_session.compute_review_files(&repo)
-        });
-        match res {
-            Ok(files) => self.review_files = files,
-            Err(err) => self.banner = Some(format!("Review error: {err}")),
-        }
-        cx.notify();
+        let epoch = self.generation;
+        self.dirty_review = false;
+        let mut session_copy = self.workbench.read(cx).review_session.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("git.review", repo.root().display().to_string());
+                    if !repo.is_valid_repo() {
+                        return Ok::<_, anyhow::Error>((Vec::new(), session_copy));
+                    }
+                    let files = session_copy.compute_review_files(&repo)?;
+                    Ok((files, session_copy))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                match res {
+                    Ok((files, updated_session)) => {
+                        this.workbench.update(cx, |wb, _| {
+                            wb.review_session = updated_session;
+                        });
+                        this.review_files = files;
+                    }
+                    Err(err) => this.banner = Some(format!("Review error: {err}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refresh_tools(&mut self, cx: &mut Context<Self>) {
-        if let Some(repo) = self.repo(cx) {
-            self.stashes = repo.list_stashes().unwrap_or_default();
-            self.worktrees = repo.list_worktrees().unwrap_or_default();
-            self.submodules = repo.list_submodules().unwrap_or_default();
-            self.reflog_entries = repo.reflog(30).unwrap_or_default();
-        }
-        self.shelves = list_shelves(&Self::shelves_dir()).unwrap_or_default();
-        cx.notify();
+        let repo = self.repo(cx);
+        let epoch = self.generation;
+        self.dirty_tools = false;
+        let shelves_dir = Self::shelves_dir();
+        cx.spawn(async move |this, cx| {
+            let data = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("git.tools", "stashes/worktrees/submodules/reflog/shelves");
+                    let (stashes, worktrees, submodules, reflog) = if let Some(repo) = repo {
+                        if repo.is_valid_repo() {
+                            (
+                                repo.list_stashes().unwrap_or_default(),
+                                repo.list_worktrees().unwrap_or_default(),
+                                repo.list_submodules().unwrap_or_default(),
+                                repo.reflog(30).unwrap_or_default(),
+                            )
+                        } else {
+                            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                        }
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                    };
+                    let shelves = list_shelves(&shelves_dir).unwrap_or_default();
+                    (stashes, worktrees, submodules, reflog, shelves)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                this.stashes = data.0;
+                this.worktrees = data.1;
+                this.submodules = data.2;
+                this.reflog_entries = data.3;
+                this.shelves = data.4;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn load_rebase_plan(&mut self, count: usize, cx: &mut Context<Self>) {
         let Some(repo) = self.repo(cx) else { return };
-        match repo.load_rebase_candidates(count) {
-            Ok(items) => {
-                self.rebase_plan = items;
-                self.banner = Some(format!(
-                    "Loaded {} commits for Interactive Rebase planning",
-                    self.rebase_plan.len()
-                ));
-            }
-            Err(err) => {
-                self.banner = Some(format!("Load rebase commits failed: {err}"));
-            }
-        }
-        cx.notify();
+        let epoch = self.generation;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("git.rebase_plan", format!("count={count}"));
+                    repo.load_rebase_candidates(count)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != epoch {
+                    return;
+                }
+                match res {
+                    Ok(items) => {
+                        this.rebase_plan = items;
+                        this.banner = Some(format!(
+                            "Loaded {} commits for Interactive Rebase planning",
+                            this.rebase_plan.len()
+                        ));
+                    }
+                    Err(err) => {
+                        this.banner = Some(format!("Load rebase commits failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_conflict_file(&mut self, rel_path: String, cx: &mut Context<Self>) {
@@ -1588,108 +1899,167 @@ impl GitPanel {
                                 Button::new("log-load-more")
                                     .xsmall()
                                     .outline()
-                                    .label("Load More")
+                                    .label(if self.loading_graph {
+                                        "Loading…"
+                                    } else {
+                                        "Load More"
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.load_more_log(cx);
                                     })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{} commits", self.graph_rows.len())),
                             ),
                     )
                     .child(
-                        div()
-                            .id("git-graph-scroll")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .children(self.graph_rows.iter().enumerate().map(|(ri, row)| {
-                                let oid = row.commit.oid.clone();
-                                let lane = row.lane;
-                                let color = lane_colors[row.color_idx % lane_colors.len()];
-                                let edges = row.edges.clone();
-                                let lane_width = ((row.lane_count.max(1) + 1) * 14).min(140) as f32;
+                        uniform_list(
+                            "git-graph-list",
+                            self.graph_rows.len(),
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                let theme = cx.theme();
+                                let list_active = theme.list_active;
+                                let muted_fg = theme.muted_foreground;
+                                let primary = theme.primary;
+                                let primary_bg = theme.primary.opacity(0.2);
+                                let selected_oid = this
+                                    .selected_commit
+                                    .as_ref()
+                                    .map(|d| d.commit.oid.clone());
 
-                                h_flex()
-                                    .id(("graph-row", ri))
-                                    .h(px(24.0))
-                                    .px_2()
-                                    .gap_2()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.list_active))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(repo) = this.repo(cx) {
-                                            if let Ok(details) = repo.commit_details(&oid) {
-                                                this.selected_commit = Some(details);
-                                                cx.notify();
-                                            }
-                                        }
-                                    }))
-                                    .child(
-                                        canvas(
-                                            |_, _, _| (),
-                                            move |bounds, _, window, _| {
-                                                let mid_y = bounds.origin.y + bounds.size.height * 0.5;
-                                                for edge in &edges {
-                                                    let ec =
-                                                        lane_colors[edge.color_idx % lane_colors.len()];
-                                                    let x1 = bounds.origin.x
-                                                        + px((edge.from_lane * 14 + 7) as f32);
-                                                    let x2 = bounds.origin.x
-                                                        + px((edge.to_lane * 14 + 7) as f32);
-                                                    let mut builder = PathBuilder::stroke(px(1.6));
-                                                    builder.move_to(point(x1, bounds.origin.y));
-                                                    builder.line_to(point(
-                                                        x2,
-                                                        bounds.origin.y + bounds.size.height,
-                                                    ));
-                                                    if let Ok(path) = builder.build() {
-                                                        window.paint_path(path, ec);
-                                                    }
-                                                }
-                                                let cx_pt =
-                                                    bounds.origin.x + px((lane * 14 + 7) as f32);
-                                                window.paint_quad(
-                                                    fill(
-                                                        Bounds::new(
-                                                            point(cx_pt - px(3.5), mid_y - px(3.5)),
-                                                            size(px(7.0), px(7.0)),
-                                                        ),
-                                                        color,
-                                                    )
-                                                    .corner_radii(px(3.5)),
-                                                );
-                                            },
-                                        )
-                                        .w(px(lane_width))
-                                        .h(px(24.0)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(row.commit.short_oid.clone()),
-                                    )
-                                    .children(row.commit.refs.iter().take(2).map(|r| {
-                                        div()
-                                            .px_1()
-                                            .rounded_sm()
-                                            .bg(theme.primary.opacity(0.2))
-                                            .text_xs()
-                                            .text_color(theme.primary)
-                                            .child(r.clone())
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_xs()
-                                            .truncate()
-                                            .child(row.commit.subject.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(row.commit.author_name.clone()),
-                                    )
-                            })),
+                                range
+                                    .map(|ri| {
+                                        let row = &this.graph_rows[ri];
+                                        let oid = row.commit.oid.clone();
+                                        let is_selected = selected_oid.as_deref() == Some(oid.as_str());
+                                        let lane = row.lane;
+                                        let color = lane_colors[row.color_idx % lane_colors.len()];
+                                        let edges = row.edges.clone();
+                                        let lane_width =
+                                            ((row.lane_count.max(1) + 1) * 14).min(140) as f32;
+
+                                        h_flex()
+                                            .id(("graph-row", ri))
+                                            .w_full()
+                                            .h(px(24.0))
+                                            .px_2()
+                                            .gap_2()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .bg(if is_selected {
+                                                list_active
+                                            } else {
+                                                transparent_black()
+                                            })
+                                            .hover(move |s| s.bg(list_active))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.load_commit_details(oid.clone(), cx);
+                                            }))
+                                            .child(
+                                                canvas(
+                                                    |_, _, _| (),
+                                                    move |bounds, _, window, _| {
+                                                        let mid_y = bounds.origin.y
+                                                            + bounds.size.height * 0.5;
+                                                        for edge in &edges {
+                                                            let ec = lane_colors[edge.color_idx
+                                                                % lane_colors.len()];
+                                                            let x1 = bounds.origin.x
+                                                                + px((edge.from_lane * 14 + 7)
+                                                                    as f32);
+                                                            if edge.from_lane == edge.to_lane {
+                                                                // Fast GPU quad for straight vertical lanes (no path tessellation)
+                                                                window.paint_quad(fill(
+                                                                    Bounds::new(
+                                                                        point(
+                                                                            x1 - px(0.9),
+                                                                            bounds.origin.y,
+                                                                        ),
+                                                                        size(
+                                                                            px(1.8),
+                                                                            bounds.size.height,
+                                                                        ),
+                                                                    ),
+                                                                    ec,
+                                                                ));
+                                                            } else {
+                                                                let x2 = bounds.origin.x
+                                                                    + px((edge.to_lane * 14 + 7)
+                                                                        as f32);
+                                                                let mut builder =
+                                                                    PathBuilder::stroke(px(1.6));
+                                                                builder.move_to(point(
+                                                                    x1,
+                                                                    bounds.origin.y,
+                                                                ));
+                                                                builder.line_to(point(
+                                                                    x2,
+                                                                    bounds.origin.y
+                                                                        + bounds.size.height,
+                                                                ));
+                                                                if let Ok(path) = builder.build() {
+                                                                    window.paint_path(path, ec);
+                                                                }
+                                                            }
+                                                        }
+                                                        let cx_pt = bounds.origin.x
+                                                            + px((lane * 14 + 7) as f32);
+                                                        window.paint_quad(
+                                                            fill(
+                                                                Bounds::new(
+                                                                    point(
+                                                                        cx_pt - px(3.5),
+                                                                        mid_y - px(3.5),
+                                                                    ),
+                                                                    size(px(7.0), px(7.0)),
+                                                                ),
+                                                                color,
+                                                            )
+                                                            .corner_radii(px(3.5)),
+                                                        );
+                                                    },
+                                                )
+                                                .w(px(lane_width))
+                                                .h(px(24.0)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted_fg)
+                                                    .child(row.commit.short_oid.clone()),
+                                            )
+                                            .children(row.commit.refs.iter().take(2).map(|r| {
+                                                div()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(primary_bg)
+                                                    .text_xs()
+                                                    .text_color(primary)
+                                                    .child(r.clone())
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_xs()
+                                                    .truncate()
+                                                    .child(row.commit.subject.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted_fg)
+                                                    .child(row.commit.author_name.clone()),
+                                            )
+                                            .into_any_element()
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .flex_1()
+                        .size_full(),
                     ),
             )
             .child(
@@ -1736,19 +2106,15 @@ impl GitPanel {
                                                 .outline()
                                                 .label("Cherry-Pick")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(repo) = this.repo(cx) {
-                                                        match repo.cherry_pick(&oid_cp) {
-                                                            Ok(_) => {
-                                                                this.banner =
-                                                                    Some("Cherry-pick applied".into());
-                                                                this.refresh_all(cx);
-                                                            }
-                                                            Err(e) => {
-                                                                this.banner = Some(format!("{e}"));
-                                                                cx.notify();
-                                                            }
-                                                        }
-                                                    }
+                                                    let oid = oid_cp.clone();
+                                                    this.run_git_action(
+                                                        "git.cherry_pick",
+                                                        move |repo| {
+                                                            repo.cherry_pick(&oid)?;
+                                                            Ok("Cherry-pick applied".into())
+                                                        },
+                                                        cx,
+                                                    );
                                                 })),
                                         )
                                         .child(
@@ -1757,20 +2123,15 @@ impl GitPanel {
                                                 .outline()
                                                 .label("Revert")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(repo) = this.repo(cx) {
-                                                        match repo.revert_commit(&oid_rv) {
-                                                            Ok(_) => {
-                                                                this.banner = Some(
-                                                                    "Revert commit created".into(),
-                                                                );
-                                                                this.refresh_all(cx);
-                                                            }
-                                                            Err(e) => {
-                                                                this.banner = Some(format!("{e}"));
-                                                                cx.notify();
-                                                            }
-                                                        }
-                                                    }
+                                                    let oid = oid_rv.clone();
+                                                    this.run_git_action(
+                                                        "git.revert",
+                                                        move |repo| {
+                                                            repo.revert_commit(&oid)?;
+                                                            Ok("Revert commit created".into())
+                                                        },
+                                                        cx,
+                                                    );
                                                 })),
                                         )
                                         .child(
@@ -2619,7 +2980,7 @@ impl Render for GitPanel {
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sub_tab = GitSubTab::LogGraph;
-                                        if this.graph_rows.is_empty() {
+                                        if this.dirty_log || this.graph_rows.is_empty() {
                                             this.reload_log_from_start(cx);
                                         }
                                         cx.notify();
@@ -2700,18 +3061,14 @@ impl Render for GitPanel {
                                     .ghost()
                                     .label("Fetch")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(repo) = this.repo(cx) {
-                                            match repo.fetch(None) {
-                                                Ok(_) => {
-                                                    this.banner = Some("Fetch completed".into());
-                                                    this.refresh_all(cx);
-                                                }
-                                                Err(e) => {
-                                                    this.banner = Some(format!("{e}"));
-                                                    cx.notify();
-                                                }
-                                            }
-                                        }
+                                        this.run_git_action(
+                                            "git.fetch",
+                                            |repo| {
+                                                repo.fetch(None)?;
+                                                Ok("Fetch completed".into())
+                                            },
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
@@ -2720,18 +3077,14 @@ impl Render for GitPanel {
                                     .ghost()
                                     .label("Pull")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(repo) = this.repo(cx) {
-                                            match repo.pull(false) {
-                                                Ok(_) => {
-                                                    this.banner = Some("Pull completed".into());
-                                                    this.refresh_all(cx);
-                                                }
-                                                Err(e) => {
-                                                    this.banner = Some(format!("{e}"));
-                                                    cx.notify();
-                                                }
-                                            }
-                                        }
+                                        this.run_git_action(
+                                            "git.pull",
+                                            |repo| {
+                                                repo.pull(false)?;
+                                                Ok("Pull completed".into())
+                                            },
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
@@ -2740,18 +3093,14 @@ impl Render for GitPanel {
                                     .ghost()
                                     .label("Push")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(repo) = this.repo(cx) {
-                                            match repo.push(None) {
-                                                Ok(_) => {
-                                                    this.banner = Some("Push completed".into());
-                                                    this.refresh_all(cx);
-                                                }
-                                                Err(e) => {
-                                                    this.banner = Some(format!("{e}"));
-                                                    cx.notify();
-                                                }
-                                            }
-                                        }
+                                        this.run_git_action(
+                                            "git.push",
+                                            |repo| {
+                                                repo.push(None)?;
+                                                Ok("Push completed".into())
+                                            },
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(

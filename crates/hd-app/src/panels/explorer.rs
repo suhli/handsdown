@@ -1,3 +1,4 @@
+use crate::perf_log::PerfSpan;
 use crate::state::{DraggedTreePath, WorkbenchEvent, WorkbenchModel};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -68,8 +69,10 @@ pub struct ExplorerPanel {
     workbench: Entity<WorkbenchModel>,
     focus_handle: FocusHandle,
     expanded_workspaces: HashSet<Uuid>,
+    known_workspaces: HashSet<Uuid>,
     expanded_dirs: HashSet<PathBuf>,
     loaded_dirs: HashMap<PathBuf, Vec<DirEntryInfo>>,
+    loading_dirs: HashSet<PathBuf>,
     selected_path: Option<PathBuf>,
     inline_input: Entity<InputState>,
     inline_create: Option<InlineCreateMode>,
@@ -135,7 +138,9 @@ impl ExplorerPanel {
                     .map(|w| w.id)
                     .collect();
                 this.expanded_workspaces.retain(|id| valid_ids.contains(id));
-                this.ensure_active_workspace_expanded(cx);
+                this.known_workspaces.retain(|id| valid_ids.contains(id));
+                // Only auto-expand newly added Directory Workspaces so collapsed ones stay collapsed
+                this.auto_expand_new_workspaces(cx);
                 cx.notify();
             }
             _ => {}
@@ -152,8 +157,10 @@ impl ExplorerPanel {
             workbench,
             focus_handle,
             expanded_workspaces: HashSet::new(),
+            known_workspaces: HashSet::new(),
             expanded_dirs: HashSet::new(),
             loaded_dirs: HashMap::new(),
+            loading_dirs: HashSet::new(),
             selected_path: None,
             inline_input,
             inline_create: None,
@@ -161,13 +168,24 @@ impl ExplorerPanel {
             error_banner: None,
             _subscriptions: subs,
         };
-        panel.ensure_active_workspace_expanded(cx);
+        panel.auto_expand_new_workspaces(cx);
         panel
     }
 
-    fn ensure_active_workspace_expanded(&mut self, cx: &mut Context<Self>) {
-        if let Some(ws) = self.workbench.read(cx).active_workspace().cloned() {
-            if ws.has_directories() {
+    fn auto_expand_new_workspaces(&mut self, cx: &mut Context<Self>) {
+        let (all_ids, active_ws) = {
+            let wb = self.workbench.read(cx);
+            let ids: Vec<Uuid> = wb.registry.workspaces.iter().map(|w| w.id).collect();
+            (ids, wb.active_workspace().cloned())
+        };
+        let mut newly_seen = HashSet::new();
+        for id in all_ids {
+            if self.known_workspaces.insert(id) {
+                newly_seen.insert(id);
+            }
+        }
+        if let Some(ws) = active_ws {
+            if ws.has_directories() && newly_seen.contains(&ws.id) {
                 self.expanded_workspaces.insert(ws.id);
                 if let Some(root) = ws.primary_root().cloned() {
                     self.expanded_dirs.insert(root.clone());
@@ -186,21 +204,58 @@ impl ExplorerPanel {
         }
     }
 
+    /// Loads a single directory level asynchronously on `cx.background_executor()`,
+    /// serving instant RAM cache hits synchronously without flicker.
     fn reload_dir(&mut self, dir: PathBuf, env: &WorkspaceEnv, cx: &mut Context<Self>) {
-        let res = self.workbench.read(cx).read_dir_cached_in_env(&dir, env);
-        match res {
-            Ok(entries) => {
-                self.loaded_dirs.insert(dir, entries);
-                self.error_banner = None;
-            }
-            Err(err) => {
-                self.error_banner = Some(format!("Read error: {err}"));
-            }
+        if let Some(cached) = self.workbench.read(cx).read_dir_cached_only(&dir) {
+            self.loaded_dirs.insert(dir, cached);
+            self.error_banner = None;
+            cx.notify();
+            return;
         }
-        cx.notify();
+        if !self.loading_dirs.insert(dir.clone()) {
+            return;
+        }
+        let backend = match self.workbench.read(cx).backend_for_env(env) {
+            Ok(b) => b,
+            Err(err) => {
+                self.loading_dirs.remove(&dir);
+                self.error_banner = Some(format!("Backend error: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+        let dir_bg = dir.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("dir.read_dir", dir_bg.display().to_string());
+                    backend.read_dir(&dir_bg)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading_dirs.remove(&dir);
+                match res {
+                    Ok(entries) => {
+                        this.workbench
+                            .read(cx)
+                            .insert_dir_cache(dir.clone(), entries.clone());
+                        this.loaded_dirs.insert(dir, entries);
+                        this.error_banner = None;
+                    }
+                    Err(err) => {
+                        this.error_banner = Some(format!("Read error: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn toggle_dir(&mut self, dir: PathBuf, env: &WorkspaceEnv, cx: &mut Context<Self>) {
+        let _span = PerfSpan::ui_with("explorer.toggle_dir", dir.display().to_string());
         if self.expanded_dirs.contains(&dir) {
             self.expanded_dirs.remove(&dir);
         } else {
@@ -212,10 +267,16 @@ impl ExplorerPanel {
         cx.notify();
     }
 
-    fn toggle_dir_workspace(&mut self, ws_id: Uuid, root: PathBuf, env: &WorkspaceEnv, cx: &mut Context<Self>) {
-        self.workbench.update(cx, |wb, cx| {
-            wb.switch_workspace(ws_id, cx);
-        });
+    /// Purely toggles expand/collapse of a Directory Workspace in O(1) without triggering
+    /// heavy workspace-switch / watcher / Git side effects.
+    fn toggle_dir_workspace(
+        &mut self,
+        ws_id: Uuid,
+        root: PathBuf,
+        env: &WorkspaceEnv,
+        cx: &mut Context<Self>,
+    ) {
+        let _span = PerfSpan::ui_with("explorer.toggle_workspace", root.display().to_string());
         if self.expanded_workspaces.contains(&ws_id) {
             self.expanded_workspaces.remove(&ws_id);
         } else {
@@ -354,15 +415,19 @@ impl ExplorerPanel {
                             .items_center()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.list_active.opacity(0.6)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.workbench.update(cx, |wb, cx| {
-                                    wb.toggle_workspace_group(gid, cx);
-                                });
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.workbench.update(cx, |wb, cx| {
+                                        wb.toggle_workspace_group(gid, cx);
+                                    });
+                                }),
+                            )
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    let _span = PerfSpan::ui("explorer.open_context_menu.group");
                                     this.context_menu = Some(ContextMenuState {
                                         position: ev.position,
                                         target: ContextTarget::Group {
@@ -489,11 +554,14 @@ impl ExplorerPanel {
 
                         let root_click = root_path.clone();
                         let env_click = ws_env.clone();
+                        let root_chev = root_path.clone();
+                        let env_chev = ws_env.clone();
                         let root_ctx = root_path.clone();
                         let env_ctx = ws_env.clone();
                         let name_ctx = ws_name.clone();
                         let root_drag = root_path.clone();
                         let name_drag = ws_name.clone();
+                        let is_loading_root = self.loading_dirs.contains(&root_path);
 
                         let mut file_rows = Vec::new();
                         if is_expanded {
@@ -538,6 +606,7 @@ impl ExplorerPanel {
                                     .on_mouse_down(
                                         MouseButton::Right,
                                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            let _span = PerfSpan::ui("explorer.open_context_menu.dir_ws");
                                             this.context_menu = Some(ContextMenuState {
                                                 position: ev.position,
                                                 target: ContextTarget::DirectoryWorkspace {
@@ -551,9 +620,27 @@ impl ExplorerPanel {
                                         }),
                                     )
                                     .child(
-                                        Icon::new(chev)
-                                            .xsmall()
-                                            .text_color(theme.muted_foreground),
+                                        div()
+                                            .p(px(2.0))
+                                            .rounded_sm()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.context_menu = None;
+                                                    this.toggle_dir_workspace(
+                                                        ws_id,
+                                                        root_chev.clone(),
+                                                        &env_chev,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(
+                                                Icon::new(chev)
+                                                    .xsmall()
+                                                    .text_color(theme.muted_foreground),
+                                            ),
                                     )
                                     .child(
                                         Icon::new(folder_icon)
@@ -568,6 +655,14 @@ impl ExplorerPanel {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(ws_name),
                                     )
+                                    .when(is_loading_root, |h| {
+                                        h.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("…"),
+                                        )
+                                    })
                                     .when(matches!(ws_env, WorkspaceEnv::Wsl { .. }), |h| {
                                         h.child(
                                             div()
@@ -736,6 +831,7 @@ impl ExplorerPanel {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
+                            let _span = PerfSpan::ui_with("explorer.context_action", id);
                             cx.stop_propagation();
                             this.context_menu = None;
                             on_click(this, window, cx);

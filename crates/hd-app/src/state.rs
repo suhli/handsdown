@@ -1,3 +1,4 @@
+use crate::perf_log::PerfSpan;
 use gpui_kit::{Context, EventEmitter};
 use hd_core::{
     AppConfig, BoundedLruCache, CacheStats, DirEntryInfo, LocalBackend, TerminalProfile,
@@ -58,6 +59,7 @@ pub struct WorkbenchModel {
     pub dir_cache: Mutex<BoundedLruCache<PathBuf, Vec<DirEntryInfo>>>,
     pub quick_open_cache: Mutex<QuickOpenCache>,
     pub watcher: Option<CoalescedWatcher>,
+    pub watcher_generation: u64,
     pub deferred_git_invalidation: DeferredInvalidation,
     pub review_session: ReviewSession,
     pub startup_ms: u128,
@@ -134,6 +136,7 @@ impl WorkbenchModel {
             dir_cache: Mutex::new(BoundedLruCache::new(max_dirs, 8 * 1024 * 1024)),
             quick_open_cache: Mutex::new(QuickOpenCache::new(max_qo, Duration::from_secs(60))),
             watcher: None,
+            watcher_generation: 0,
             deferred_git_invalidation: DeferredInvalidation::default(),
             review_session: ReviewSession::default(),
             startup_ms: boot_started.elapsed().as_millis(),
@@ -159,55 +162,90 @@ impl WorkbenchModel {
         self.active_workspace().and_then(|w| w.primary_root().cloned())
     }
 
+    /// Constructs a lightweight `GitRepo` handle WITHOUT spawning `git rev-parse` on the UI thread.
+    /// Validation (`is_valid_repo`) must always happen inside `cx.background_executor()`.
     pub fn primary_git_repo(&self) -> Option<GitRepo> {
         let root = self.primary_root()?;
-        let repo = GitRepo::with_backend(
+        Some(GitRepo::with_backend(
             root,
             self.config.git.git_binary.clone(),
             Arc::clone(&self.backend),
-        );
-        if repo.is_valid_repo() {
-            Some(repo)
-        } else {
-            None
-        }
+        ))
     }
 
-    /// Reads a directory lazily with bounded LRU caching (depth = 1) using the given env's backend.
-    pub fn read_dir_cached_in_env(
-        &self,
-        dir: &Path,
-        env: &WorkspaceEnv,
-    ) -> anyhow::Result<Vec<DirEntryInfo>> {
-        if let Some(hit) = self.dir_cache.lock().get(&dir.to_path_buf()).cloned() {
-            return Ok(hit);
-        }
-        let entries = if env == self.backend.env() {
-            self.backend.read_dir(dir)?
-        } else {
-            let b = create_backend(env)?;
-            b.read_dir(dir)?
-        };
+    pub fn read_dir_cached_only(&self, dir: &Path) -> Option<Vec<DirEntryInfo>> {
+        self.dir_cache.lock().get(&dir.to_path_buf()).cloned()
+    }
+
+    pub fn insert_dir_cache(&self, dir: PathBuf, entries: Vec<DirEntryInfo>) {
         let approx_bytes = entries.len() * 128 + 64;
-        self.dir_cache
-            .lock()
-            .insert(dir.to_path_buf(), entries.clone(), approx_bytes);
-        Ok(entries)
+        self.dir_cache.lock().insert(dir, entries, approx_bytes);
     }
 
-    pub fn start_watcher(&mut self) {
+    pub fn backend_for_env(&self, env: &WorkspaceEnv) -> anyhow::Result<Arc<dyn WorkspaceBackend>> {
+        if env == self.backend.env() {
+            Ok(Arc::clone(&self.backend))
+        } else {
+            Ok(Arc::from(create_backend(env)?))
+        }
+    }
+
+    /// Saves `workspaces.json` on a background thread so UI clicks never stall on disk I/O / AV.
+    pub fn save_registry_async(&self, cx: &mut Context<Self>) {
+        let snapshot = self.registry.clone();
+        let path = self.registry_path.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _span = PerfSpan::bg("registry.save", path.display().to_string());
+                if let Err(err) = snapshot.save_to(&path) {
+                    tracing::warn!("failed to save workspace registry: {err}");
+                }
+            })
+            .detach();
+    }
+
+    /// Drops any previous watcher off-thread and starts a new `CoalescedWatcher` asynchronously
+    /// so `notify::RecommendedWatcher` setup/teardown NEVER blocks the UI thread.
+    pub fn start_watcher_async(&mut self, cx: &mut Context<Self>) {
+        self.watcher_generation = self.watcher_generation.wrapping_add(1);
+        let epoch = self.watcher_generation;
+        if let Some(old) = self.watcher.take() {
+            cx.background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("watcher.drop", "previous watcher");
+                    drop(old);
+                })
+                .detach();
+        }
         let roots = self.active_roots();
         if roots.is_empty() || !matches!(self.backend.env(), WorkspaceEnv::Local) {
-            self.watcher = None;
             return;
         }
-        match CoalescedWatcher::start(&roots, self.config.performance.watcher_debounce_ms) {
-            Ok(w) => self.watcher = Some(w),
-            Err(err) => {
-                tracing::warn!("file watcher unavailable: {err}");
-                self.watcher = None;
-            }
-        }
+        let debounce_ms = self.config.performance.watcher_debounce_ms;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("watcher.start", format!("{} root(s)", roots.len()));
+                    CoalescedWatcher::start(&roots, debounce_ms)
+                })
+                .await;
+            let _ = this.update(cx, |wb, _| {
+                if wb.watcher_generation != epoch {
+                    if let Ok(stale) = res {
+                        std::thread::spawn(move || drop(stale));
+                    }
+                    return;
+                }
+                match res {
+                    Ok(w) => wb.watcher = Some(w),
+                    Err(err) => {
+                        tracing::warn!("file watcher unavailable: {err}");
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn poll_watcher(&mut self, cx: &mut Context<Self>) {
@@ -251,10 +289,11 @@ impl WorkbenchModel {
     }
 
     pub fn open_file(&mut self, path: PathBuf, line: Option<usize>, cx: &mut Context<Self>) {
+        let _span = PerfSpan::ui_with("workbench.open_file", path.display().to_string());
         if let Some(ws) = self.registry.active_mut() {
             ws.record_recent_file(path.clone());
         }
-        let _ = self.registry.save_to(&self.registry_path);
+        self.save_registry_async(cx);
         cx.emit(WorkbenchEvent::OpenFile { path, line });
     }
 
@@ -262,16 +301,16 @@ impl WorkbenchModel {
         if self.registry.active_workspace_id == Some(id) {
             return;
         }
+        let _span = PerfSpan::ui("workbench.switch_workspace");
         if let Some(ws) = self.registry.workspaces.iter().find(|w| w.id == id).cloned() {
             self.registry.active_workspace_id = Some(id);
             self.backend = match create_backend(&ws.env) {
                 Ok(b) => Arc::from(b),
                 Err(_) => Arc::new(LocalBackend::new()),
             };
-            self.dir_cache.lock().clear();
             self.quick_open_cache.lock().invalidate();
-            self.start_watcher();
-            let _ = self.registry.save_to(&self.registry_path);
+            self.start_watcher_async(cx);
+            self.save_registry_async(cx);
             self.status_message = format!("Switched to workspace '{}'", ws.name);
             cx.emit(WorkbenchEvent::WorkspaceChanged);
             cx.notify();
@@ -335,10 +374,11 @@ impl WorkbenchModel {
         group_id: Option<uuid::Uuid>,
         cx: &mut Context<Self>,
     ) -> uuid::Uuid {
+        let _span = PerfSpan::ui("workbench.create_terminal_workspace");
         let mut ws = WorkspaceState::new_terminal(name, env);
         ws.group_id = group_id;
         let id = self.registry.upsert(ws);
-        let _ = self.registry.save_to(&self.registry_path);
+        self.save_registry_async(cx);
         cx.emit(WorkbenchEvent::WorkspaceChanged);
         cx.notify();
         id
@@ -382,22 +422,22 @@ impl WorkbenchModel {
     }
 
     pub fn remove_workspace(&mut self, id: uuid::Uuid, cx: &mut Context<Self>) {
+        let _span = PerfSpan::ui("workbench.remove_workspace");
         let was_active = self.registry.active_workspace_id == Some(id);
         if self.registry.remove_workspace(id) {
-            self.dir_cache.lock().clear();
             self.quick_open_cache.lock().invalidate();
             if was_active {
                 if let Some(ws) = self.registry.active().cloned() {
                     if let Ok(b) = create_backend(&ws.env) {
                         self.backend = Arc::from(b);
                     }
-                    self.start_watcher();
+                    self.start_watcher_async(cx);
                 } else {
                     self.backend = Arc::new(LocalBackend::new());
-                    self.watcher = None;
+                    self.start_watcher_async(cx);
                 }
             }
-            let _ = self.registry.save_to(&self.registry_path);
+            self.save_registry_async(cx);
             self.status_message = "Removed Workspace".into();
             cx.emit(WorkbenchEvent::WorkspaceChanged);
             cx.notify();
@@ -427,7 +467,7 @@ impl WorkbenchModel {
     ) {
         match self.registry.create_group(name, parent_id) {
             Ok(_) => {
-                let _ = self.registry.save_to(&self.registry_path);
+                self.save_registry_async(cx);
                 self.status_message = "Created Workspace Group".into();
                 cx.notify();
             }
@@ -440,15 +480,16 @@ impl WorkbenchModel {
 
     pub fn delete_workspace_group(&mut self, group_id: uuid::Uuid, cx: &mut Context<Self>) {
         if self.registry.delete_group(group_id) {
-            let _ = self.registry.save_to(&self.registry_path);
+            self.save_registry_async(cx);
             self.status_message = "Removed Workspace Group (member workspaces kept)".into();
             cx.notify();
         }
     }
 
     pub fn toggle_workspace_group(&mut self, group_id: uuid::Uuid, cx: &mut Context<Self>) {
+        let _span = PerfSpan::ui("workbench.toggle_group");
         self.registry.toggle_group_collapsed(group_id);
-        let _ = self.registry.save_to(&self.registry_path);
+        self.save_registry_async(cx);
         cx.notify();
     }
 
@@ -463,7 +504,7 @@ impl WorkbenchModel {
             .assign_workspace_to_group(workspace_id, group_id)
             .is_ok()
         {
-            let _ = self.registry.save_to(&self.registry_path);
+            self.save_registry_async(cx);
             cx.notify();
         }
     }

@@ -253,7 +253,47 @@ impl Render for SettingsPanel {
                                         diag.open_editors,
                                         diag.active_terminals
                                     )),
-                            ),
+                            )
+                            .child({
+                                let log_path = crate::perf_log::log_file_path();
+                                let log_open = log_path.clone();
+                                let log_copy = log_path.to_string_lossy().to_string();
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("Perf Log: {}", log_path.display())),
+                                    )
+                                    .child(
+                                        Button::new("set-open-log")
+                                            .xsmall()
+                                            .outline()
+                                            .label("Open Log")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.workbench.update(cx, |wb, cx| {
+                                                    wb.open_file(log_open.clone(), None, cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("set-copy-log")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Copy Path")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    log_copy.clone(),
+                                                ));
+                                                this.workbench.update(cx, |wb, cx| {
+                                                    wb.set_status("Copied perf log path", cx);
+                                                });
+                                            })),
+                                    )
+                            }),
                     )
                     // 3. Workspace Quick Commands
                     .child(

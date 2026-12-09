@@ -2,6 +2,7 @@
 
 mod actions;
 mod panels;
+mod perf_log;
 mod state;
 mod workbench;
 
@@ -13,12 +14,7 @@ use workbench::WorkbenchView;
 fn main() {
     let boot_started = Instant::now();
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+    let _log_path = perf_log::init_logging();
 
     let initial_root = std::env::args().nth(1).map(PathBuf::from);
 

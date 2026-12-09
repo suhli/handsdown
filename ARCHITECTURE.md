@@ -60,3 +60,8 @@ All business logic crates (`hd-core`, `hd-fs`, `hd-search`, `hd-terminal`, `hd-g
 - `hd-fs::watcher` coalesces rapid filesystem events (e.g., an external coding agent editing dozens of files) into deduplicated batches within a configurable debounce window (default 150ms).
 - Safe save checks file mtime + content hash before writing; external edits never silently overwrite dirty editor buffers.
 - `hd-git::review` creates an isolated Review Baseline under HandsDown's app state directory (recording `HEAD`, staged/unstaged patch snapshots, and untracked file digests) without modifying the user's Git index, branches, or reflog.
+
+### 3.5 UI-Thread Isolation, Virtualization & Performance Logging (`hd-app::perf_log`)
+- **Strict UI vs Background Threading**: All subprocess invocations (`git`, `rg`, `wsl.exe`), filesystem enumeration (`read_dir`), `notify` watcher setup/teardown, and workspace registry disk persistence execute on `cx.background_executor()` with generation/epoch guards to discard stale in-flight completions.
+- **Virtualized Git Graph**: `GitPanel`'s Log/Graph list uses GPUI's native `uniform_list` so only visible rows are laid out and painted, using GPU quads (`paint_quad`) for straight vertical lanes and `PathBuilder` only for diagonal merge/branch edges.
+- **Performance Logging**: Structured logs with thread IDs and millisecond timings are written to `%LOCALAPPDATA%\handsdown\logs\handsdown.log` (5 MiB bounded rotation on startup). Any UI-thread `PerfSpan::ui` exceeding `16 ms` automatically emits a `WARN [perf.ui] SLOW UI-THREAD OP` entry.
