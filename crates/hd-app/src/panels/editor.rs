@@ -115,7 +115,7 @@ impl EditorPanel {
                     is_dir,
                     rev,
                     rev_label,
-                    commit_own_diff,
+                    source,
                 } => {
                     this.open_diff_tab(
                         DiffTabRequest {
@@ -124,7 +124,7 @@ impl EditorPanel {
                             is_dir: *is_dir,
                             rev: rev.clone(),
                             rev_label: rev_label.clone(),
-                            commit_own_diff: *commit_own_diff,
+                            source: *source,
                         },
                         cx,
                     );

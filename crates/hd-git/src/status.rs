@@ -158,6 +158,24 @@ impl GitRepo {
         Ok(())
     }
 
+    pub fn stage_all(&self) -> Result<()> {
+        self.run_checked(&["add", "-A"])?;
+        Ok(())
+    }
+
+    pub fn unstage_all(&self) -> Result<()> {
+        let has_head = self
+            .run(&["rev-parse", "--verify", "HEAD"])
+            .map(|o| o.success())
+            .unwrap_or(false);
+        if has_head {
+            self.run_checked(&["reset", "HEAD"])?;
+        } else {
+            self.run_checked(&["rm", "--cached", "-r", "-q", "."])?;
+        }
+        Ok(())
+    }
+
     /// Reverts working tree changes for specific tracked files only.
     /// Does not remove untracked files unless caller explicitly deletes them.
     pub fn revert_worktree_files(&self, paths: &[&str]) -> Result<()> {

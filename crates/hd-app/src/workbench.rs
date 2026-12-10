@@ -4,6 +4,7 @@ use crate::panels::explorer::ExplorerPanel;
 use crate::panels::git::{GitPanel, GitSubTab};
 use crate::panels::search::SearchPanel;
 use crate::panels::settings::SettingsPanel;
+use crate::panels::source_control::SourceControlPanel;
 use crate::panels::terminal::TerminalPanel;
 use crate::state::{GitQuickOp, GitViewKind, WorkbenchEvent, WorkbenchModel};
 use gpui_kit::assets::IconName;
@@ -32,6 +33,7 @@ pub enum ActiveOverlay {
 pub enum LeftSidebarTab {
     Workspace,
     Search,
+    SourceControl,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,7 @@ pub struct WorkbenchView {
     terminal_open: bool,
     explorer: Entity<ExplorerPanel>,
     search: Entity<SearchPanel>,
+    source_control: Entity<SourceControlPanel>,
     editor: Entity<EditorPanel>,
     git: Entity<GitPanel>,
     terminal: Entity<TerminalPanel>,
@@ -87,6 +90,7 @@ impl WorkbenchView {
 
         let explorer = cx.new(|cx| ExplorerPanel::new(workbench.clone(), window, cx));
         let search = cx.new(|cx| SearchPanel::new(workbench.clone(), window, cx));
+        let source_control = cx.new(|cx| SourceControlPanel::new(workbench.clone(), window, cx));
         let editor = cx.new(|cx| EditorPanel::new(workbench.clone(), window, cx));
         let git = cx.new(|cx| GitPanel::new(workbench.clone(), window, cx));
         let terminal = cx.new(|cx| TerminalPanel::new(workbench.clone(), window, cx));
@@ -95,6 +99,8 @@ impl WorkbenchView {
         let overlay_input = cx.new(|cx| InputState::new(window, cx).placeholder("Type to search..."));
 
         let mut subs = Vec::new();
+        subs.push(cx.observe(&source_control, |_, _, cx| cx.notify()));
+        subs.push(cx.observe(&git, |_, _, cx| cx.notify()));
         subs.push(cx.subscribe_in(&workbench, window, |this, _, ev, _, cx| match ev {
             WorkbenchEvent::OpenFile { .. }
             | WorkbenchEvent::OpenDiffTab { .. }
@@ -147,6 +153,7 @@ impl WorkbenchView {
         // Non-blocking startup: defer ConPTY spawn, WSL discovery, FS watcher, and initial Git status!
         let wb_bg = workbench.clone();
         let git_bg = git.clone();
+        let sc_bg = source_control.clone();
         let term_bg = terminal.clone();
         cx.spawn(async move |_, cx| {
             // Defer initial terminal ConPTY spawn past first frame paint
@@ -166,6 +173,9 @@ impl WorkbenchView {
             });
             let _ = git_bg.update(cx, |g, cx| {
                 g.refresh_status_only(cx);
+            });
+            let _ = sc_bg.update(cx, |sc, cx| {
+                sc.refresh(cx);
             });
         })
         .detach();
@@ -218,6 +228,7 @@ impl WorkbenchView {
             terminal_open: true,
             explorer,
             search,
+            source_control,
             editor,
             git,
             terminal,
@@ -236,6 +247,9 @@ impl WorkbenchView {
         } else {
             self.active_sidebar = tab;
             self.left_sidebar_open = true;
+            if tab == LeftSidebarTab::SourceControl {
+                self.source_control.update(cx, |sc, cx| sc.refresh(cx));
+            }
         }
         cx.notify();
     }
@@ -640,7 +654,8 @@ impl WorkbenchView {
                     ("Toggle Bottom Terminal Dock", "Ctrl+`"),
                     ("New Terminal Tab", ""),
                     ("Clear Terminal Buffer & Snapshot", "Ctrl+Shift+K"),
-                    ("Focus Git & Review Panel", "Ctrl+Shift+G"),
+                    ("Source Control (Stage / Commit / Stash)", "Ctrl+Shift+G"),
+                    ("Open Git Log / Graph Tab", ""),
                     ("Create Agent Review Baseline", ""),
                     ("Switch Workspace", "Ctrl+Alt+W"),
                     ("Toggle Dark / Light Theme", ""),
@@ -692,8 +707,14 @@ impl WorkbenchView {
                                             "Clear Terminal Buffer & Snapshot" => {
                                                 this.terminal.update(cx, |t, cx| t.clear_active_buffer(cx))
                                             }
-                                            "Focus Git & Review Panel" => {
-                                                this.open_git_in_editor_tab(GitViewKind::Changes, cx);
+                                            "Source Control (Stage / Commit / Stash)" => {
+                                                this.active_sidebar = LeftSidebarTab::SourceControl;
+                                                this.left_sidebar_open = true;
+                                                this.source_control
+                                                    .update(cx, |sc, cx| sc.refresh(cx));
+                                            }
+                                            "Open Git Log / Graph Tab" => {
+                                                this.open_git_in_editor_tab(GitViewKind::LogGraph, cx);
                                             }
                                             "Create Agent Review Baseline" => {
                                                 this.open_git_in_editor_tab(GitViewKind::Review, cx);
@@ -997,7 +1018,10 @@ impl Render for WorkbenchView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusGit, _, cx| {
-                this.open_git_in_editor_tab(GitViewKind::Changes, cx);
+                this.active_sidebar = LeftSidebarTab::SourceControl;
+                this.left_sidebar_open = true;
+                this.source_control.update(cx, |sc, cx| sc.refresh(cx));
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.select_main(MainViewTab::Settings, cx);
@@ -1084,6 +1108,9 @@ impl Render for WorkbenchView {
                     self.left_sidebar_open && self.active_sidebar == LeftSidebarTab::Workspace;
                 let srch_active =
                     self.left_sidebar_open && self.active_sidebar == LeftSidebarTab::Search;
+                let sc_active =
+                    self.left_sidebar_open && self.active_sidebar == LeftSidebarTab::SourceControl;
+                let sc_changes = self.source_control.read(cx).total_changes();
                 let ed_active = self.active_main == MainViewTab::Editor;
                 let set_active = self.active_main == MainViewTab::Settings;
                 let term_active = self.terminal_open;
@@ -1137,6 +1164,9 @@ impl Render for WorkbenchView {
                     let sidebar_view: AnyElement = match self.active_sidebar {
                         LeftSidebarTab::Workspace => self.explorer.clone().into_any_element(),
                         LeftSidebarTab::Search => self.search.clone().into_any_element(),
+                        LeftSidebarTab::SourceControl => {
+                            self.source_control.clone().into_any_element()
+                        }
                     };
                     h_resizable("hd-main-split")
                         .child(
@@ -1200,6 +1230,42 @@ impl Render for WorkbenchView {
                                                 );
                                             })),
                                     ))
+                                    .child(
+                                        act_wrap(
+                                            sc_active,
+                                            Button::new("act-sc")
+                                                .small()
+                                                .ghost()
+                                                .icon(IconName::GitBranch)
+                                                .tooltip("Source Control — Stage, Commit & Stash (Ctrl+Shift+G)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_or_select_sidebar(
+                                                        LeftSidebarTab::SourceControl,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .when(sc_changes > 0, |w| {
+                                            let badge = if sc_changes > 99 {
+                                                "99+".to_string()
+                                            } else {
+                                                sc_changes.to_string()
+                                            };
+                                            w.child(
+                                                div()
+                                                    .absolute()
+                                                    .right(px(3.0))
+                                                    .bottom(px(2.0))
+                                                    .px(px(4.0))
+                                                    .rounded_full()
+                                                    .bg(theme.primary)
+                                                    .text_color(theme.primary_foreground)
+                                                    .text_size(px(9.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child(badge),
+                                            )
+                                        }),
+                                    )
                                     .child(
                                         div()
                                             .my(px(4.0))
@@ -1317,8 +1383,9 @@ impl Render for WorkbenchView {
                                     .ghost()
                                     .cursor_pointer()
                                     .label(format!("⎇ {branch_badge}"))
+                                    .tooltip("Open Git Branches & Log Graph")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_git_in_editor_tab(GitViewKind::Changes, cx);
+                                        this.open_git_in_editor_tab(GitViewKind::LogGraph, cx);
                                     })),
                             )
                             .child(div().text_color(theme.muted_foreground).child(status_msg)),

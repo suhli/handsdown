@@ -41,6 +41,20 @@ pub enum GitQuickOp {
     Push,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffTabSource {
+    /// Working tree vs a specific revision (`git diff <rev> -- <path>`)
+    WorkingVsRev,
+    /// Changes introduced by commit `rev` (`git show <rev> -- <path>`)
+    Commit,
+    /// Staged index vs HEAD (`git diff --cached -- <path>`)
+    Staged,
+    /// Unstaged working tree vs index (`git diff -- <path>`, with untracked fallback)
+    Unstaged,
+    /// Stash entry contents (`git stash show -p --include-untracked <rev>`)
+    Stash,
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkbenchEvent {
     OpenFile {
@@ -58,7 +72,7 @@ pub enum WorkbenchEvent {
         is_dir: bool,
         rev: String,
         rev_label: String,
-        commit_own_diff: bool,
+        source: DiffTabSource,
     },
     OpenGitHistoryTab {
         repo_root: PathBuf,
@@ -518,7 +532,7 @@ impl WorkbenchModel {
         is_dir: bool,
         rev: String,
         rev_label: String,
-        commit_own_diff: bool,
+        source: DiffTabSource,
         cx: &mut Context<Self>,
     ) {
         cx.emit(WorkbenchEvent::OpenDiffTab {
@@ -527,7 +541,7 @@ impl WorkbenchModel {
             is_dir,
             rev,
             rev_label,
-            commit_own_diff,
+            source,
         });
     }
 
@@ -569,7 +583,7 @@ impl WorkbenchModel {
                 is_dir,
                 rev: "HEAD".into(),
                 rev_label: "HEAD".into(),
-                commit_own_diff: false,
+                source: DiffTabSource::WorkingVsRev,
             });
         } else {
             cx.emit(WorkbenchEvent::OpenGitHistoryTab {

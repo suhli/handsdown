@@ -1,4 +1,5 @@
 use crate::cli::GitRepo;
+use crate::diff::{FileDiff, parse_unified_diff};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -250,6 +251,39 @@ impl GitRepo {
     pub fn stash_apply(&self, reference: &str, pop: bool) -> Result<String> {
         let cmd = if pop { "pop" } else { "apply" };
         self.run_checked(&["stash", cmd, reference])
+    }
+
+    pub fn stash_drop(&self, reference: &str) -> Result<String> {
+        self.run_checked(&["stash", "drop", reference])
+    }
+
+    pub fn stash_clear(&self) -> Result<String> {
+        self.run_checked(&["stash", "clear"])
+    }
+
+    /// Returns parsed file diffs for a stash entry (`git stash show -p --include-untracked`).
+    pub fn stash_show_diff(&self, reference: &str) -> Result<Vec<FileDiff>> {
+        let out = self.run(&[
+            "stash",
+            "show",
+            "-p",
+            "--include-untracked",
+            "--no-color",
+            "--unified=3",
+            reference,
+        ])?;
+        if out.success() {
+            return Ok(parse_unified_diff(&out.stdout_string()));
+        }
+        let raw = self.run_checked(&[
+            "stash",
+            "show",
+            "-p",
+            "--no-color",
+            "--unified=3",
+            reference,
+        ])?;
+        Ok(parse_unified_diff(&raw))
     }
 
     pub fn list_worktrees(&self) -> Result<Vec<WorktreeInfo>> {

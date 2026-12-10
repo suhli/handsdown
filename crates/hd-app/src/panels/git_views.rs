@@ -1,5 +1,5 @@
 use crate::perf_log::PerfSpan;
-use crate::state::{GitDiffTargetKind, WorkbenchModel};
+use crate::state::{DiffTabSource, GitDiffTargetKind, WorkbenchModel};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -181,13 +181,14 @@ pub struct DiffTabRequest {
     pub is_dir: bool,
     pub rev: String,
     pub rev_label: String,
-    /// When `true`, shows the changes introduced by commit `rev` (`git show`);
-    /// when `false`, compares Working Tree against `rev` (`git diff <rev>`).
-    pub commit_own_diff: bool,
+    pub source: DiffTabSource,
 }
 
 impl DiffTabRequest {
     pub fn display_target(&self) -> String {
+        if self.source == DiffTabSource::Stash {
+            return self.rev.clone();
+        }
         self.rel_path
             .as_deref()
             .filter(|s| !s.is_empty() && *s != ".")
@@ -202,6 +203,9 @@ impl DiffTabRequest {
     }
 
     pub fn tab_title(&self) -> String {
+        if self.source == DiffTabSource::Stash {
+            return format!("Stash: {}", self.rev);
+        }
         let short_name = self
             .rel_path
             .as_deref()
@@ -213,12 +217,22 @@ impl DiffTabRequest {
                     .and_then(|n| n.to_str())
                     .unwrap_or("Repo")
             });
-        format!("{short_name} ↔ {}", self.rev_label)
+        match self.source {
+            DiffTabSource::Staged => format!("{short_name} (Staged)"),
+            DiffTabSource::Unstaged => format!("{short_name} (Working Tree)"),
+            _ => format!("{short_name} ↔ {}", self.rev_label),
+        }
     }
 
     pub fn tab_key(&self) -> PathBuf {
         let p = self.rel_path.as_deref().unwrap_or(".");
-        let kind = if self.commit_own_diff { "commit" } else { "wt" };
+        let kind = match self.source {
+            DiffTabSource::WorkingVsRev => "wt",
+            DiffTabSource::Commit => "commit",
+            DiffTabSource::Staged => "staged",
+            DiffTabSource::Unstaged => "unstaged",
+            DiffTabSource::Stash => "stash",
+        };
         PathBuf::from(format!(
             "diff://{}/{}/{}/{}",
             self.repo_root.display(),
@@ -289,10 +303,40 @@ impl DiffTabView {
                     if !repo.is_valid_repo() {
                         anyhow::bail!("Not a Git repository");
                     }
-                    if req.commit_own_diff {
-                        repo.diff_commit_path(&req.rev, req.rel_path.as_deref())
-                    } else {
-                        repo.diff_working_path_against_rev(&req.rev, req.rel_path.as_deref())
+                    match req.source {
+                        DiffTabSource::Commit => {
+                            repo.diff_commit_path(&req.rev, req.rel_path.as_deref())
+                        }
+                        DiffTabSource::WorkingVsRev => {
+                            repo.diff_working_path_against_rev(&req.rev, req.rel_path.as_deref())
+                        }
+                        DiffTabSource::Staged => {
+                            repo.diff_working_tree(req.rel_path.as_deref(), true)
+                        }
+                        DiffTabSource::Unstaged => {
+                            let diffs = repo.diff_working_tree(req.rel_path.as_deref(), false)?;
+                            if !diffs.is_empty() {
+                                Ok(diffs)
+                            } else if let Some(ref p) = req.rel_path {
+                                let full = repo.root().join(p);
+                                if full.is_file() {
+                                    let text = repo
+                                        .backend()
+                                        .read_file(&full)
+                                        .ok()
+                                        .and_then(|b| String::from_utf8(b).ok())
+                                        .unwrap_or_default();
+                                    let mut d = hd_git::compute_text_diff(p, "", &text);
+                                    d.is_new_file = true;
+                                    Ok(vec![d])
+                                } else {
+                                    Ok(Vec::new())
+                                }
+                            } else {
+                                Ok(Vec::new())
+                            }
+                        }
+                        DiffTabSource::Stash => repo.stash_show_diff(&req.rev),
                     }
                 })
                 .await;
@@ -1159,7 +1203,11 @@ impl Render for GitHistoryTabView {
                 is_dir: false,
                 rev,
                 rev_label: rev_label.clone(),
-                commit_own_diff: self.selected_commit_own,
+                source: if self.selected_commit_own {
+                    DiffTabSource::Commit
+                } else {
+                    DiffTabSource::WorkingVsRev
+                },
             }
         });
         let open_file_path = current_diff
@@ -1338,7 +1386,7 @@ impl Render for GitHistoryTabView {
                                                             r.is_dir,
                                                             r.rev,
                                                             r.rev_label,
-                                                            r.commit_own_diff,
+                                                            r.source,
                                                             cx,
                                                         );
                                                     });

@@ -147,5 +147,24 @@ mod integration_tests {
         assert!(!repo_vs_root.is_empty());
         let commit_all = repo.diff_commit_path(root_oid, None).unwrap();
         assert!(!commit_all.is_empty());
+
+        // Stage All & Unstage All
+        repo.stage_all().unwrap();
+        let st_all = repo.status().unwrap();
+        assert!(!st_all.staged_files().is_empty());
+        repo.unstage_all().unwrap();
+        let st_none = repo.status().unwrap();
+        assert!(st_none.staged_files().is_empty());
+
+        // Stash push, list, show diff, apply, and drop
+        repo.stash_push(Some("wip stash test"), true).unwrap();
+        let stashes = repo.list_stashes().unwrap();
+        assert_eq!(stashes.len(), 1);
+        assert!(stashes[0].message.contains("wip stash test"));
+        let stash_diffs = repo.stash_show_diff(&stashes[0].reference).unwrap();
+        assert!(!stash_diffs.is_empty());
+        repo.stash_apply(&stashes[0].reference, false).unwrap();
+        repo.stash_drop(&stashes[0].reference).unwrap();
+        assert!(repo.list_stashes().unwrap().is_empty());
     }
 }

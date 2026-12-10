@@ -1,6 +1,6 @@
 use crate::panels::git_views::render_file_diff_body;
 use crate::perf_log::PerfSpan;
-use crate::state::{WorkbenchEvent, WorkbenchModel};
+use crate::state::{DiffTabSource, WorkbenchEvent, WorkbenchModel};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -2440,7 +2440,7 @@ impl GitPanel {
                                                             false,
                                                             oid,
                                                             lbl,
-                                                            true,
+                                                            DiffTabSource::Commit,
                                                             cx,
                                                         );
                                                     });
