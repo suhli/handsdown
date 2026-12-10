@@ -104,7 +104,9 @@ impl WorkbenchView {
         subs.push(cx.subscribe_in(&workbench, window, |this, _, ev, _, cx| match ev {
             WorkbenchEvent::OpenFile { .. }
             | WorkbenchEvent::OpenDiffTab { .. }
-            | WorkbenchEvent::OpenGitHistoryTab { .. } => {
+            | WorkbenchEvent::OpenGitHistoryTab { .. }
+            | WorkbenchEvent::OpenGitBlameTab { .. }
+            | WorkbenchEvent::OpenLineHistoryTab { .. } => {
                 this.active_main = MainViewTab::Editor;
                 cx.notify();
             }

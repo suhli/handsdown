@@ -80,6 +80,17 @@ pub enum WorkbenchEvent {
         is_dir: bool,
         target: Option<GitDiffTargetKind>,
     },
+    OpenGitBlameTab {
+        repo_root: PathBuf,
+        rel_path: String,
+        initial_line: Option<usize>,
+    },
+    OpenLineHistoryTab {
+        repo_root: PathBuf,
+        rel_path: String,
+        start_line: usize,
+        end_line: usize,
+    },
     OpenGitViewTab {
         view: GitViewKind,
     },
@@ -542,6 +553,40 @@ impl WorkbenchModel {
             rev,
             rev_label,
             source,
+        });
+    }
+
+    pub fn open_git_blame_tab(
+        &mut self,
+        workspace_id: Option<uuid::Uuid>,
+        repo_root: PathBuf,
+        rel_path: String,
+        initial_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ws_id) = workspace_id {
+            self.switch_workspace(ws_id, cx);
+        }
+        cx.emit(WorkbenchEvent::OpenGitBlameTab {
+            repo_root,
+            rel_path,
+            initial_line,
+        });
+    }
+
+    pub fn open_line_history_tab(
+        &mut self,
+        repo_root: PathBuf,
+        rel_path: String,
+        start_line: usize,
+        end_line: usize,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(WorkbenchEvent::OpenLineHistoryTab {
+            repo_root,
+            rel_path,
+            start_line,
+            end_line,
         });
     }
 

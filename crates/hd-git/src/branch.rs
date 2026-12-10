@@ -31,9 +31,29 @@ pub struct WorktreeInfo {
 pub struct BlameLine {
     pub line_number: usize,
     pub oid: String,
+    pub full_oid: String,
     pub author: String,
     pub timestamp: i64,
     pub summary: String,
+    pub line_content: String,
+}
+
+impl BlameLine {
+    pub fn is_uncommitted(&self) -> bool {
+        !self.full_oid.is_empty() && self.full_oid.bytes().all(|b| b == b'0')
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LineHistoryEntry {
+    pub oid: String,
+    pub short_oid: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub timestamp: i64,
+    pub subject: String,
+    pub body: String,
+    pub diffs: Vec<FileDiff>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,20 +344,23 @@ impl GitRepo {
         let raw = self.run_checked(&["blame", "--line-porcelain", "--", path])?;
         let mut out = Vec::new();
         let mut cur_oid = String::new();
+        let mut cur_full_oid = String::new();
         let mut cur_author = String::new();
         let mut cur_time = 0i64;
         let mut cur_summary = String::new();
         let mut line_no = 0usize;
 
         for line in raw.lines() {
-            if line.starts_with('\t') {
+            if let Some(content) = line.strip_prefix('\t') {
                 line_no += 1;
                 out.push(BlameLine {
                     line_number: line_no,
                     oid: cur_oid.clone(),
+                    full_oid: cur_full_oid.clone(),
                     author: cur_author.clone(),
                     timestamp: cur_time,
                     summary: cur_summary.clone(),
+                    line_content: content.to_string(),
                 });
             } else if let Some(a) = line.strip_prefix("author ") {
                 cur_author = a.to_string();
@@ -347,10 +370,57 @@ impl GitRepo {
                 cur_summary = s.to_string();
             } else if line.len() >= 40 && line.as_bytes()[..40].iter().all(|b| b.is_ascii_hexdigit())
             {
+                cur_full_oid = line[..40].to_string();
                 cur_oid = line[..8].to_string();
             }
         }
         Ok(out)
+    }
+
+    /// Runs `git log -L <start_line>,<end_line>:<path>` to retrieve the revision history
+    /// and exact evolution diffs for a selected line range (IntelliJ IDEA "Show History for Selection").
+    pub fn line_history(
+        &self,
+        path: &str,
+        start_line: usize,
+        end_line: usize,
+        limit: usize,
+    ) -> Result<Vec<LineHistoryEntry>> {
+        let s = start_line.max(1);
+        let e = end_line.max(s);
+        let range_spec = format!("{s},{e}:{path}");
+        let lim = format!("-n{}", limit.max(1));
+        let raw = self.run_checked(&[
+            "log",
+            "--no-color",
+            &lim,
+            "-L",
+            &range_spec,
+            "--format=__HD_LH__%x1f%H%x1f%h%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%b%x1e",
+        ])?;
+
+        let mut entries = Vec::new();
+        for chunk in raw.split("__HD_LH__\x1f").skip(1) {
+            let (header, diff_part) = match chunk.split_once('\x1e') {
+                Some((h, d)) => (h, d),
+                None => (chunk, ""),
+            };
+            let fields: Vec<&str> = header.split('\x1f').collect();
+            if fields.len() < 6 {
+                continue;
+            }
+            entries.push(LineHistoryEntry {
+                oid: fields[0].trim().to_string(),
+                short_oid: fields[1].trim().to_string(),
+                author_name: fields[2].trim().to_string(),
+                author_email: fields[3].trim().to_string(),
+                timestamp: fields[4].trim().parse().unwrap_or(0),
+                subject: fields[5].trim().to_string(),
+                body: fields.get(6).map(|s| s.trim().to_string()).unwrap_or_default(),
+                diffs: parse_unified_diff(diff_part),
+            });
+        }
+        Ok(entries)
     }
 
     pub fn reflog(&self, limit: usize) -> Result<Vec<ReflogEntry>> {

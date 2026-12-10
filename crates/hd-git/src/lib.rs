@@ -6,9 +6,9 @@ pub mod review;
 pub mod status;
 
 pub use branch::{
-    BlameLine, BranchInfo, ConflictBlock, ConflictChoice, RebaseAction, RebasePlanItem,
-    ReflogEntry, ResetMode, StashEntry, SubmoduleInfo, WorktreeInfo, build_rebase_todo,
-    parse_conflict_blocks, resolve_conflict_content,
+    BlameLine, BranchInfo, ConflictBlock, ConflictChoice, LineHistoryEntry, RebaseAction,
+    RebasePlanItem, ReflogEntry, ResetMode, StashEntry, SubmoduleInfo, WorktreeInfo,
+    build_rebase_todo, parse_conflict_blocks, resolve_conflict_content,
 };
 pub use cli::{GitRepo, discover_workspace_repos};
 pub use diff::{
@@ -147,6 +147,20 @@ mod integration_tests {
         assert!(!repo_vs_root.is_empty());
         let commit_all = repo.diff_commit_path(root_oid, None).unwrap();
         assert!(!commit_all.is_empty());
+
+        // Verify blame_file captures full_oid & line_content, and line_history (git log -L) tracks selection
+        let blame = repo.blame_file("lib.rs").unwrap();
+        assert_eq!(blame.len(), 5);
+        assert_eq!(blame[0].line_content, "line1_changed_again");
+        assert_eq!(blame[0].full_oid.len(), 40);
+        assert!(!blame[0].is_uncommitted());
+        assert!(blame[4].is_uncommitted()); // line5_added is unstaged!
+
+        let lh = repo.line_history("lib.rs", 1, 1, 20).unwrap();
+        assert_eq!(lh.len(), 2); // "Stage only line1" + "Initial commit"
+        assert_eq!(lh[0].subject, "Stage only line1");
+        assert!(!lh[0].diffs.is_empty());
+        assert_eq!(lh[1].subject, "Initial commit");
 
         // Stage All & Unstage All
         repo.stage_all().unwrap();

@@ -2060,6 +2060,25 @@ impl ExplorerPanel {
 
                 // Git File Actions + floating Diff with... submenu
                 entries.push(CtxMenuEntry::Separator);
+                let root_blame = workspace_root.clone();
+                let rel_blame = rel_path.clone();
+                push_action!(
+                    entries,
+                    "ctx-file-git-blame",
+                    "Git: Annotate with Git Blame".into(),
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.open_git_blame_tab(
+                                Some(workspace_id),
+                                root_blame.clone(),
+                                rel_blame.clone(),
+                                None,
+                                cx,
+                            );
+                        });
+                    }),
+                );
                 let root_hist = workspace_root.clone();
                 let rel_hist = Some(rel_path.clone());
                 push_action!(

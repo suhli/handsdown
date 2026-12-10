@@ -1,12 +1,16 @@
 use crate::panels::git::GitPanel;
 use crate::panels::git_views::{
-    DiffTabRequest, DiffTabView, GitHistoryTabRequest, GitHistoryTabView, HistoryPickerMode,
+    DiffTabRequest, DiffTabView, GitBlameTabRequest, GitBlameTabView, GitHistoryTabRequest,
+    GitHistoryTabView, HistoryPickerMode, LineHistoryTabRequest, LineHistoryTabView,
 };
-use crate::state::{WorkbenchEvent, WorkbenchModel};
+use crate::state::{GitDiffTargetKind, GitViewKind, WorkbenchEvent, WorkbenchModel};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, Position};
+use gpui_kit::component::input::{
+    Copy as EditorCopy, Cut as EditorCut, Editor, EditorState, Input, InputEvent, InputState,
+    Paste as EditorPaste, Position, SelectAll as EditorSelectAll,
+};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,7 +20,8 @@ use hd_fs::{
     TailUpdate, detect_language_from_path, extract_symbols, format_with_external_tool,
     load_document, save_document_safe,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 pub enum TabBody {
     Code {
@@ -39,7 +44,36 @@ pub enum TabBody {
     },
     Diff(Entity<DiffTabView>),
     GitHistory(Entity<GitHistoryTabView>),
+    GitBlame(Entity<GitBlameTabView>),
+    LineHistory(Entity<LineHistoryTabView>),
     GitWorkbench(Entity<GitPanel>),
+}
+
+#[derive(Debug, Clone)]
+struct EditorContextMenuState {
+    position: Point<Pixels>,
+    file_path: PathBuf,
+    is_untitled: bool,
+    start_line: usize,
+    end_line: usize,
+    /// `(optional workspace_id, repo_root, posix rel_path)` when file is inside a Git repo/workspace.
+    repo_info: Option<(Option<Uuid>, PathBuf, String)>,
+    open_path: Vec<&'static str>,
+}
+
+enum EditorCtxEntry {
+    Header(String),
+    Separator,
+    Action {
+        id: &'static str,
+        label: String,
+        on_click: Box<dyn Fn(&mut EditorPanel, &mut Window, &mut Context<EditorPanel>)>,
+    },
+    Submenu {
+        id: &'static str,
+        label: String,
+        items: Vec<EditorCtxEntry>,
+    },
 }
 
 pub struct OpenTab {
@@ -62,6 +96,7 @@ pub struct EditorPanel {
     outline_symbols: Vec<DocumentSymbol>,
     large_search_input: Entity<InputState>,
     status_notice: Option<String>,
+    context_menu: Option<EditorContextMenuState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -151,6 +186,36 @@ impl EditorPanel {
                     };
                     this.open_git_history_tab(req, cx);
                 }
+                WorkbenchEvent::OpenGitBlameTab {
+                    repo_root,
+                    rel_path,
+                    initial_line,
+                } => {
+                    this.open_git_blame_tab(
+                        GitBlameTabRequest {
+                            repo_root: repo_root.clone(),
+                            rel_path: rel_path.clone(),
+                            initial_line: *initial_line,
+                        },
+                        cx,
+                    );
+                }
+                WorkbenchEvent::OpenLineHistoryTab {
+                    repo_root,
+                    rel_path,
+                    start_line,
+                    end_line,
+                } => {
+                    this.open_line_history_tab(
+                        LineHistoryTabRequest {
+                            repo_root: repo_root.clone(),
+                            rel_path: rel_path.clone(),
+                            start_line: *start_line,
+                            end_line: *end_line,
+                        },
+                        cx,
+                    );
+                }
                 WorkbenchEvent::FsChanged(batch) => {
                     this.handle_external_changes(&batch.modified_paths, window, cx);
                 }
@@ -192,6 +257,7 @@ impl EditorPanel {
             outline_symbols: Vec::new(),
             large_search_input,
             status_notice: None,
+            context_menu: None,
             _subscriptions: subs,
         }
     }
@@ -239,6 +305,18 @@ impl EditorPanel {
                 1,
             )),
             TabBody::GitHistory(view) => Some((
+                view.read(cx).summary(),
+                tab.title.clone(),
+                1,
+                1,
+            )),
+            TabBody::GitBlame(view) => Some((
+                view.read(cx).summary(),
+                tab.title.clone(),
+                1,
+                1,
+            )),
+            TabBody::LineHistory(view) => Some((
                 view.read(cx).summary(),
                 tab.title.clone(),
                 1,
@@ -334,6 +412,166 @@ impl EditorPanel {
         cx.notify();
     }
 
+    /// Opens (or activates & jumps to line in) a Git Blame tab inside EditorPanel.
+    pub fn open_git_blame_tab(&mut self, request: GitBlameTabRequest, cx: &mut Context<Self>) {
+        let key = request.tab_key();
+        let target_line = request.initial_line;
+        if let Some(existing_ix) = self.tabs.iter().position(|t| t.path == key) {
+            self.active_index = Some(existing_ix);
+            if let Some(TabBody::GitBlame(view)) = self.tabs.get(existing_ix).map(|t| &t.body) {
+                view.update(cx, |v, cx| {
+                    if let Some(ln) = target_line {
+                        v.jump_to_line(ln, cx);
+                    }
+                    v.reload(cx);
+                });
+            }
+            self.sync_open_count(cx);
+            cx.notify();
+            return;
+        }
+        let title = request.tab_title();
+        let wb = self.workbench.clone();
+        let view = cx.new(|cx| GitBlameTabView::new(wb, request, cx));
+        self.tabs.push(OpenTab {
+            path: key,
+            title,
+            is_untitled: true,
+            body: TabBody::GitBlame(view),
+        });
+        self.active_index = Some(self.tabs.len() - 1);
+        self.status_notice = None;
+        self.sync_open_count(cx);
+        cx.notify();
+    }
+
+    /// Opens (or activates & reloads) a Line/Selection History (`git log -L`) tab inside EditorPanel.
+    pub fn open_line_history_tab(
+        &mut self,
+        request: LineHistoryTabRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let key = request.tab_key();
+        if let Some(existing_ix) = self.tabs.iter().position(|t| t.path == key) {
+            self.active_index = Some(existing_ix);
+            if let Some(TabBody::LineHistory(view)) = self.tabs.get(existing_ix).map(|t| &t.body) {
+                view.update(cx, |v, cx| v.reload(cx));
+            }
+            self.sync_open_count(cx);
+            cx.notify();
+            return;
+        }
+        let title = request.tab_title();
+        let wb = self.workbench.clone();
+        let view = cx.new(|cx| LineHistoryTabView::new(wb, request, cx));
+        self.tabs.push(OpenTab {
+            path: key,
+            title,
+            is_untitled: true,
+            body: TabBody::LineHistory(view),
+        });
+        self.active_index = Some(self.tabs.len() - 1);
+        self.status_notice = None;
+        self.sync_open_count(cx);
+        cx.notify();
+    }
+
+    /// Resolves `(optional workspace_id, repo_root, posix rel_path)` for an open file.
+    fn resolve_repo_for_file(
+        &self,
+        path: &Path,
+        cx: &App,
+    ) -> Option<(Option<Uuid>, PathBuf, String)> {
+        let clean = hd_core::strip_win_extended_prefix(path.to_path_buf());
+        let wb = self.workbench.read(cx);
+        if let Some(ws) = wb.registry.workspace_for_path(&clean) {
+            if let Some(root) = ws.primary_root() {
+                let clean_root = hd_core::strip_win_extended_prefix(root.clone());
+                if let Ok(rel) = clean.strip_prefix(&clean_root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if !rel_str.is_empty() {
+                        return Some((Some(ws.id), clean_root, rel_str));
+                    }
+                }
+            }
+        }
+        // Fallback: walk up parents looking for `.git`
+        let mut cur = clean.parent();
+        while let Some(dir) = cur {
+            if dir.join(".git").exists() {
+                if let Ok(rel) = clean.strip_prefix(dir) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if !rel_str.is_empty() {
+                        return Some((None, dir.to_path_buf(), rel_str));
+                    }
+                }
+            }
+            cur = dir.parent();
+        }
+        None
+    }
+
+    /// Computes exact 1-based `(start_line, end_line)` for the active editor's selection (or cursor line).
+    fn selection_line_range(editor: &Entity<EditorState>, cx: &App) -> (usize, usize) {
+        let state = editor.read(cx);
+        let range = state.selected_range();
+        let cursor_ln = state.cursor_position().line as usize + 1;
+        if range.start == range.end {
+            return (cursor_ln, cursor_ln);
+        }
+        let text = state.value();
+        let bytes = text.as_bytes();
+        let start = range.start.min(bytes.len());
+        let mut end = range.end.min(bytes.len());
+        if end > start && bytes.get(end - 1) == Some(&b'\n') {
+            end -= 1;
+        }
+        let start_line = bytes[..start].iter().filter(|&&b| b == b'\n').count() + 1;
+        let end_line = bytes[..end].iter().filter(|&&b| b == b'\n').count() + 1;
+        (start_line.max(1), end_line.max(start_line.max(1)))
+    }
+
+    fn open_blame_for_active(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.active_index else { return };
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        if tab.is_untitled {
+            self.status_notice = Some("Save file before running Git Blame".into());
+            cx.notify();
+            return;
+        }
+        let path = tab.path.clone();
+        let line = match &tab.body {
+            TabBody::Code { editor, .. } => Some(Self::selection_line_range(editor, cx).0),
+            TabBody::LargeFile { start_line, .. } => Some(*start_line + 1),
+            _ => None,
+        };
+        if let Some((ws_id, repo_root, rel_path)) = self.resolve_repo_for_file(&path, cx) {
+            self.workbench.update(cx, |wb, cx| {
+                wb.open_git_blame_tab(ws_id, repo_root, rel_path, line, cx);
+            });
+        } else {
+            self.status_notice = Some("File is not inside a Git repository".into());
+            cx.notify();
+        }
+    }
+
+    fn dispatch_editor_action(
+        &self,
+        action: Box<dyn Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self.active_index {
+            if let Some(TabBody::Code { editor, .. }) = self.tabs.get(ix).map(|t| &t.body) {
+                let fh = editor.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+                window.dispatch_action(action, cx);
+            }
+        }
+    }
+
     pub fn open_path(
         &mut self,
         path: PathBuf,
@@ -418,6 +656,7 @@ impl EditorPanel {
                             .folding(true)
                             .soft_wrap(cfg.word_wrap)
                             .searchable(true)
+                            .context_menu(false)
                     });
                     let text_owned = doc.text;
                     editor.update(cx, |ed, cx| {
@@ -479,6 +718,7 @@ impl EditorPanel {
                 .folding(true)
                 .soft_wrap(cfg.word_wrap)
                 .searchable(true)
+                .context_menu(false)
         });
         let tab_path = virtual_path.clone();
         let sub = cx.subscribe(&editor, move |this, _, ev, cx| {
@@ -760,9 +1000,13 @@ impl EditorPanel {
                     *visible_lines = lines;
                 }
             }
+            TabBody::GitBlame(view) => {
+                view.update(cx, |v, cx| v.jump_to_line(one_based_line, cx));
+            }
             TabBody::Binary { .. }
             | TabBody::Diff(_)
             | TabBody::GitHistory(_)
+            | TabBody::LineHistory(_)
             | TabBody::GitWorkbench(_) => {}
         }
         cx.notify();
@@ -907,6 +1151,484 @@ impl EditorPanel {
         cx.notify();
     }
 
+    fn render_editor_menu_panel(
+        &self,
+        menu_id: &'static str,
+        entries: Vec<EditorCtxEntry>,
+        depth: usize,
+        open_path: &[&'static str],
+        panel_x: f32,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const MENU_W: f32 = 248.0;
+        const EDGE_MARGIN: f32 = 8.0;
+
+        let bg_col = cx.theme().background;
+        let border_col = cx.theme().border;
+        let fg_col = cx.theme().foreground;
+        let muted_col = cx.theme().muted_foreground;
+        let list_active = cx.theme().list_active;
+
+        let mut rendered: Vec<AnyElement> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry {
+                EditorCtxEntry::Header(title) => {
+                    rendered.push(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted_col)
+                            .truncate()
+                            .child(title)
+                            .into_any_element(),
+                    );
+                }
+                EditorCtxEntry::Separator => {
+                    rendered.push(
+                        div()
+                            .my(px(2.0))
+                            .h(px(1.0))
+                            .w_full()
+                            .bg(border_col)
+                            .into_any_element(),
+                    );
+                }
+                EditorCtxEntry::Action {
+                    id,
+                    label,
+                    on_click,
+                } => {
+                    rendered.push(
+                        div()
+                            .id(id)
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(fg_col)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(list_active))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if let Some(cm) = this.context_menu.as_mut() {
+                                        if cm.open_path.len() > depth {
+                                            cm.open_path.truncate(depth);
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.context_menu = None;
+                                    on_click(this, window, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(label)
+                            .into_any_element(),
+                    );
+                }
+                EditorCtxEntry::Submenu { id, label, items } => {
+                    let is_open = open_path.get(depth).copied() == Some(id);
+                    let space_right = viewport_w - EDGE_MARGIN - (panel_x + MENU_W);
+                    let space_left = panel_x - EDGE_MARGIN;
+                    let open_left = space_right < MENU_W && space_left > space_right;
+                    let child_x = if open_left {
+                        (panel_x - MENU_W).max(EDGE_MARGIN)
+                    } else {
+                        (panel_x + MENU_W)
+                            .min((viewport_w - MENU_W - EDGE_MARGIN).max(EDGE_MARGIN))
+                    };
+
+                    let child_popup = if is_open {
+                        let sub_box = self.render_editor_menu_panel(
+                            id,
+                            items,
+                            depth + 1,
+                            open_path,
+                            child_x,
+                            viewport_w,
+                            cx,
+                        );
+                        let (anchor, offset) = if open_left {
+                            (Anchor::TopRight, point(px(-2.0), px(-5.0)))
+                        } else {
+                            (Anchor::TopLeft, point(px(MENU_W - 10.0), px(-5.0)))
+                        };
+                        Some(
+                            deferred(
+                                anchored()
+                                    .anchor(anchor)
+                                    .offset(offset)
+                                    .snap_to_window_with_margin(Edges::all(px(EDGE_MARGIN)))
+                                    .child(sub_box),
+                            )
+                            .with_priority(22 + depth),
+                        )
+                    } else {
+                        None
+                    };
+
+                    rendered.push(
+                        h_flex()
+                            .id(id)
+                            .relative()
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .justify_between()
+                            .items_center()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(fg_col)
+                            .cursor_pointer()
+                            .bg(if is_open {
+                                list_active
+                            } else {
+                                transparent_black()
+                            })
+                            .hover(move |s| s.bg(list_active))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if let Some(cm) = this.context_menu.as_mut() {
+                                        if cm.open_path.get(depth).copied() != Some(id) {
+                                            cm.open_path.truncate(depth);
+                                            cm.open_path.push(id);
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cm) = this.context_menu.as_mut() {
+                                        cm.open_path.truncate(depth);
+                                        cm.open_path.push(id);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(div().flex_1().truncate().child(label))
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .xsmall()
+                                    .text_color(muted_col),
+                            )
+                            .when_some(child_popup, |row, popup| row.child(popup))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
+        v_flex()
+            .id(SharedString::from(format!("ed-ctx-panel-{menu_id}")))
+            .w(px(MENU_W))
+            .p_1()
+            .gap(px(1.0))
+            .rounded_md()
+            .bg(bg_col)
+            .border_1()
+            .border_color(border_col)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .children(rendered)
+            .into_any_element()
+    }
+
+    fn render_editor_context_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        const MENU_W: f32 = 248.0;
+        const EDGE_MARGIN: f32 = 8.0;
+
+        let menu = self.context_menu.clone()?;
+        let start_ln = menu.start_line;
+        let end_ln = menu.end_line;
+        let range_label = if start_ln == end_ln {
+            format!("L{start_ln}")
+        } else {
+            format!("L{start_ln}–L{end_ln}")
+        };
+        let fname = menu
+            .file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Editor")
+            .to_string();
+
+        let mut entries: Vec<EditorCtxEntry> = vec![
+            EditorCtxEntry::Header(format!("{fname} ({range_label})")),
+            EditorCtxEntry::Action {
+                id: "ed-ctx-copy",
+                label: "Copy".into(),
+                on_click: Box::new(|this, window, cx| {
+                    this.dispatch_editor_action(Box::new(EditorCopy), window, cx);
+                }),
+            },
+            EditorCtxEntry::Action {
+                id: "ed-ctx-cut",
+                label: "Cut".into(),
+                on_click: Box::new(|this, window, cx| {
+                    this.dispatch_editor_action(Box::new(EditorCut), window, cx);
+                }),
+            },
+            EditorCtxEntry::Action {
+                id: "ed-ctx-paste",
+                label: "Paste".into(),
+                on_click: Box::new(|this, window, cx| {
+                    this.dispatch_editor_action(Box::new(EditorPaste), window, cx);
+                }),
+            },
+            EditorCtxEntry::Action {
+                id: "ed-ctx-selall",
+                label: "Select All".into(),
+                on_click: Box::new(|this, window, cx| {
+                    this.dispatch_editor_action(Box::new(EditorSelectAll), window, cx);
+                }),
+            },
+            EditorCtxEntry::Separator,
+        ];
+
+        let ref_text = if start_ln == end_ln {
+            format!("{}:{start_ln}", menu.file_path.display())
+        } else {
+            format!("{}:{start_ln}-{end_ln}", menu.file_path.display())
+        };
+        entries.push(EditorCtxEntry::Action {
+            id: "ed-ctx-copyref",
+            label: format!("Copy Reference ({range_label})"),
+            on_click: Box::new(move |this, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(ref_text.clone()));
+                this.status_notice = Some(format!("Copied {ref_text}"));
+            }),
+        });
+        entries.push(EditorCtxEntry::Action {
+            id: "ed-ctx-goto",
+            label: "Go to Line...".into(),
+            on_click: Box::new(|this, window, cx| {
+                this.toggle_goto_bar(window, cx);
+            }),
+        });
+        entries.push(EditorCtxEntry::Action {
+            id: "ed-ctx-fmt",
+            label: "Format Document".into(),
+            on_click: Box::new(|this, window, cx| {
+                this.format_active(window, cx);
+            }),
+        });
+
+        if !menu.is_untitled {
+            if let Some((ws_id, repo_root, rel_path)) = menu.repo_info.clone() {
+                let sel_hist_label = if start_ln == end_ln {
+                    format!("Show History for Line (L{start_ln})")
+                } else {
+                    format!("Show History for Selection (L{start_ln}–L{end_ln})")
+                };
+                let r_lh = repo_root.clone();
+                let p_lh = rel_path.clone();
+                let r_bl = repo_root.clone();
+                let p_bl = rel_path.clone();
+                let r_fh = repo_root.clone();
+                let p_fh = rel_path.clone();
+
+                let diff_targets: [(&'static str, &'static str, GitDiffTargetKind); 4] = [
+                    ("ed-ctx-d-head", "HEAD (Working Tree)", GitDiffTargetKind::Head),
+                    (
+                        "ed-ctx-d-rev",
+                        "Specific Revision (Graph)...",
+                        GitDiffTargetKind::RevisionGraph,
+                    ),
+                    ("ed-ctx-d-br", "Branch...", GitDiffTargetKind::Branch),
+                    ("ed-ctx-d-tag", "Tag...", GitDiffTargetKind::Tag),
+                ];
+                let diff_sub_items: Vec<EditorCtxEntry> = diff_targets
+                    .into_iter()
+                    .map(|(did, dlabel, kind)| {
+                        let root_d = repo_root.clone();
+                        let rel_d = rel_path.clone();
+                        EditorCtxEntry::Action {
+                            id: did,
+                            label: dlabel.into(),
+                            on_click: Box::new(move |this, _, cx| {
+                                let effective_ws = ws_id.or_else(|| {
+                                    this.workbench.read(cx).registry.active_workspace_id
+                                });
+                                if let Some(w) = effective_ws {
+                                    this.workbench.update(cx, |wb, cx| {
+                                        wb.open_git_diff_with_tab(
+                                            w,
+                                            root_d.clone(),
+                                            Some(rel_d.clone()),
+                                            false,
+                                            kind,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                        }
+                    })
+                    .collect();
+
+                let git_sub_items = vec![
+                    EditorCtxEntry::Action {
+                        id: "ed-ctx-git-sel-hist",
+                        label: sel_hist_label,
+                        on_click: Box::new(move |this, _, cx| {
+                            this.workbench.update(cx, |wb, cx| {
+                                wb.open_line_history_tab(
+                                    r_lh.clone(),
+                                    p_lh.clone(),
+                                    start_ln,
+                                    end_ln,
+                                    cx,
+                                );
+                            });
+                        }),
+                    },
+                    EditorCtxEntry::Action {
+                        id: "ed-ctx-git-blame",
+                        label: "Annotate with Git Blame".into(),
+                        on_click: Box::new(move |this, _, cx| {
+                            this.workbench.update(cx, |wb, cx| {
+                                wb.open_git_blame_tab(
+                                    ws_id,
+                                    r_bl.clone(),
+                                    p_bl.clone(),
+                                    Some(start_ln),
+                                    cx,
+                                );
+                            });
+                        }),
+                    },
+                    EditorCtxEntry::Action {
+                        id: "ed-ctx-git-file-hist",
+                        label: "Show File History".into(),
+                        on_click: Box::new(move |this, _, cx| {
+                            let effective_ws = ws_id
+                                .or_else(|| this.workbench.read(cx).registry.active_workspace_id);
+                            if let Some(w) = effective_ws {
+                                this.workbench.update(cx, |wb, cx| {
+                                    wb.open_git_history_tab(
+                                        w,
+                                        r_fh.clone(),
+                                        Some(p_fh.clone()),
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                    },
+                    EditorCtxEntry::Submenu {
+                        id: "ed-ctx-git-diff-sub",
+                        label: "Diff with...".into(),
+                        items: diff_sub_items,
+                    },
+                    EditorCtxEntry::Separator,
+                    EditorCtxEntry::Action {
+                        id: "ed-ctx-git-changes",
+                        label: "Local Changes & Commit".into(),
+                        on_click: Box::new(move |this, _, cx| {
+                            let effective_ws = ws_id
+                                .or_else(|| this.workbench.read(cx).registry.active_workspace_id);
+                            if let Some(w) = effective_ws {
+                                this.workbench.update(cx, |wb, cx| {
+                                    wb.open_git_view_tab(w, GitViewKind::Changes, cx);
+                                });
+                            }
+                        }),
+                    },
+                ];
+
+                entries.push(EditorCtxEntry::Separator);
+                entries.push(EditorCtxEntry::Submenu {
+                    id: "ed-ctx-git-sub",
+                    label: "Git".into(),
+                    items: git_sub_items,
+                });
+            }
+        }
+
+        let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width);
+        let pos_x = f32::from(menu.position.x);
+        let root_open_left = pos_x + MENU_W > vw - EDGE_MARGIN;
+        let root_x = if root_open_left {
+            (pos_x - MENU_W).max(EDGE_MARGIN)
+        } else {
+            pos_x.max(EDGE_MARGIN)
+        };
+        let root_panel = self.render_editor_menu_panel(
+            "root",
+            entries,
+            0,
+            &menu.open_path,
+            root_x,
+            vw,
+            cx,
+        );
+
+        Some(
+            div()
+                .child(
+                    deferred(
+                        anchored()
+                            .position(point(px(0.0), px(0.0)))
+                            .child(
+                                div()
+                                    .id("ed-ctx-backdrop")
+                                    .w(viewport.width)
+                                    .h(viewport.height)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.context_menu = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.context_menu = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .with_priority(20),
+                )
+                .child(
+                    deferred(
+                        anchored()
+                            .anchor(if root_open_left {
+                                Anchor::TopRight
+                            } else {
+                                Anchor::TopLeft
+                            })
+                            .position(menu.position)
+                            .snap_to_window_with_margin(Edges::all(px(EDGE_MARGIN)))
+                            .child(root_panel),
+                    )
+                    .with_priority(21),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn sync_open_count(&self, cx: &mut Context<Self>) {
         let count = self.tabs.len();
         let active_path = self
@@ -922,7 +1644,7 @@ impl EditorPanel {
 }
 
 impl Render for EditorPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let active_ix = self.active_index;
 
@@ -975,9 +1697,10 @@ impl Render for EditorPanel {
                                 };
                                 let tab_icon: Option<IconName> = match &tab.body {
                                     TabBody::Diff(_) => Some(IconName::GitCompare),
-                                    TabBody::GitHistory(_) | TabBody::GitWorkbench(_) => {
-                                        Some(IconName::GitBranch)
-                                    }
+                                    TabBody::GitHistory(_)
+                                    | TabBody::GitBlame(_)
+                                    | TabBody::LineHistory(_)
+                                    | TabBody::GitWorkbench(_) => Some(IconName::GitBranch),
                                     _ => None,
                                 };
                                 h_flex()
@@ -1072,6 +1795,17 @@ impl Render for EditorPanel {
                                                 this.refresh_outline(cx);
                                             }
                                             cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-blame")
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .label("Blame")
+                                        .tooltip("Annotate with Git Blame")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_blame_for_active(cx);
                                         })),
                                 )
                                 .child(
@@ -1181,15 +1915,42 @@ impl Render for EditorPanel {
                     )
                     .into_any_element(),
                 Some(tab) => match &tab.body {
-                    TabBody::Code { editor, .. } => h_flex()
-                        .flex_1()
-                        .size_full()
-                        .child(
-                            div()
-                                .flex_1()
-                                .size_full()
-                                .child(Editor::new(editor).bordered(false).h(relative(1.0))),
-                        )
+                    TabBody::Code { editor, .. } => {
+                        let editor_for_ctx = editor.clone();
+                        let tab_path_ctx = tab.path.clone();
+                        let tab_untitled_ctx = tab.is_untitled;
+                        h_flex()
+                            .flex_1()
+                            .size_full()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .size_full()
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            let (start_line, end_line) =
+                                                Self::selection_line_range(&editor_for_ctx, cx);
+                                            let repo_info = if tab_untitled_ctx {
+                                                None
+                                            } else {
+                                                this.resolve_repo_for_file(&tab_path_ctx, cx)
+                                            };
+                                            this.context_menu = Some(EditorContextMenuState {
+                                                position: ev.position,
+                                                file_path: tab_path_ctx.clone(),
+                                                is_untitled: tab_untitled_ctx,
+                                                start_line,
+                                                end_line,
+                                                repo_info,
+                                                open_path: Vec::new(),
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(Editor::new(editor).bordered(false).h(relative(1.0))),
+                            )
                         .when(self.show_outline, |h| {
                             let syms = self.outline_symbols.clone();
                             h.child(
@@ -1269,7 +2030,8 @@ impl Render for EditorPanel {
                                     ),
                             )
                         })
-                        .into_any_element(),
+                        .into_any_element()
+                    }
                     TabBody::LargeFile {
                         reader,
                         start_line,
@@ -1412,6 +2174,18 @@ impl Render for EditorPanel {
                         .overflow_hidden()
                         .child(view.clone())
                         .into_any_element(),
+                    TabBody::GitBlame(view) => div()
+                        .flex_1()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(view.clone())
+                        .into_any_element(),
+                    TabBody::LineHistory(view) => div()
+                        .flex_1()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(view.clone())
+                        .into_any_element(),
                     TabBody::GitWorkbench(view) => div()
                         .flex_1()
                         .size_full()
@@ -1419,6 +2193,9 @@ impl Render for EditorPanel {
                         .child(view.clone())
                         .into_any_element(),
                 },
+            })
+            .when_some(self.render_editor_context_menu(window, cx), |this, cm| {
+                this.child(cm)
             })
     }
 }

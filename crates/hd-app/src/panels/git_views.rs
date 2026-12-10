@@ -6,8 +6,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hd_core::DiffViewMode;
 use hd_git::{
-    AlignedRowKind, BranchInfo, CommitDetails, DiffLineKind, FileDiff, GitRepo, GraphLayoutState,
-    GraphRow, LogFilter, align_hunk_side_by_side, collapse_unchanged_rows,
+    AlignedRowKind, BlameLine, BranchInfo, CommitDetails, DiffLineKind, FileDiff, GitRepo,
+    GraphLayoutState, GraphRow, LineHistoryEntry, LogFilter, align_hunk_side_by_side,
+    collapse_unchanged_rows,
 };
 use std::path::PathBuf;
 
@@ -41,6 +42,12 @@ fn split_rel_path(path: &str) -> (&str, &str) {
     } else {
         (path, "")
     }
+}
+
+fn format_commit_date(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
 }
 
 fn format_commit_ts(ts: i64) -> String {
@@ -1875,6 +1882,1009 @@ impl Render for GitHistoryTabView {
                                                     .into_any_element()
                                             }),
                                     ),
+                            ),
+                    ),
+            )
+    }
+}
+
+/// Request parameters for a standalone Git Blame tab (`Annotate with Git Blame`).
+#[derive(Debug, Clone)]
+pub struct GitBlameTabRequest {
+    pub repo_root: PathBuf,
+    pub rel_path: String,
+    pub initial_line: Option<usize>,
+}
+
+impl GitBlameTabRequest {
+    pub fn tab_title(&self) -> String {
+        let short = self
+            .rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&self.rel_path);
+        format!("Blame: {short}")
+    }
+
+    pub fn tab_key(&self) -> PathBuf {
+        PathBuf::from(format!(
+            "gitblame://{}/{}",
+            self.repo_root.display(),
+            self.rel_path
+        ))
+    }
+}
+
+/// Virtualized IntelliJ IDEA-style Git Blame (`Annotate with Git Blame`) Editor Tab.
+/// Groups consecutive lines by commit, colors the gutter by commit recency, and lets
+/// users click any line to inspect its commit diff, view line history, or jump to edit.
+pub struct GitBlameTabView {
+    workbench: Entity<WorkbenchModel>,
+    request: GitBlameTabRequest,
+    lines: Vec<BlameLine>,
+    min_ts: i64,
+    max_ts: i64,
+    selected_line_idx: Option<usize>,
+    scroll_handle: UniformListScrollHandle,
+    loading: bool,
+    error: Option<String>,
+}
+
+impl GitBlameTabView {
+    pub fn new(
+        workbench: Entity<WorkbenchModel>,
+        request: GitBlameTabRequest,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self {
+            workbench,
+            request,
+            lines: Vec::new(),
+            min_ts: 0,
+            max_ts: 0,
+            selected_line_idx: None,
+            scroll_handle: UniformListScrollHandle::new(),
+            loading: false,
+            error: None,
+        };
+        view.reload(cx);
+        view
+    }
+
+    pub fn summary(&self) -> String {
+        format!("BLAME • {} • {} lines", self.request.rel_path, self.lines.len())
+    }
+
+    pub fn jump_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        if self.lines.is_empty() {
+            self.request.initial_line = Some(line);
+            return;
+        }
+        let idx = line.saturating_sub(1).min(self.lines.len().saturating_sub(1));
+        self.selected_line_idx = Some(idx);
+        self.scroll_handle
+            .scroll_to_item(idx, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let wb = self.workbench.read(cx);
+        let repo = GitRepo::with_backend(
+            self.request.repo_root.clone(),
+            wb.config.git.git_binary.clone(),
+            std::sync::Arc::clone(&wb.backend),
+        );
+        let rel = self.request.rel_path.clone();
+        self.loading = true;
+        self.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg("editor.git_blame", rel.clone());
+                    if !repo.is_valid_repo() {
+                        anyhow::bail!("Not a Git repository");
+                    }
+                    repo.blame_file(&rel)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                match res {
+                    Ok(lines) => {
+                        let mut min_t = i64::MAX;
+                        let mut max_t = i64::MIN;
+                        for l in &lines {
+                            if !l.is_uncommitted() && l.timestamp > 0 {
+                                min_t = min_t.min(l.timestamp);
+                                max_t = max_t.max(l.timestamp);
+                            }
+                        }
+                        if min_t == i64::MAX {
+                            min_t = 0;
+                            max_t = 0;
+                        }
+                        this.min_ts = min_t;
+                        this.max_ts = max_t;
+                        this.lines = lines;
+                        this.error = None;
+                        if let Some(target_ln) = this.request.initial_line {
+                            if !this.lines.is_empty() {
+                                let idx = target_ln
+                                    .saturating_sub(1)
+                                    .min(this.lines.len().saturating_sub(1));
+                                this.selected_line_idx = Some(idx);
+                                this.scroll_handle
+                                    .scroll_to_item(idx, ScrollStrategy::Center);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        this.error = Some(format!("{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for GitBlameTabView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mono_font = self
+            .workbench
+            .read(cx)
+            .config
+            .appearance
+            .mono_font_family
+            .clone();
+        let list_active = theme.list_active;
+        let muted = theme.muted_foreground;
+        let info = theme.info;
+        let warning = theme.warning;
+        let primary = theme.primary;
+        let border = theme.border;
+        let sidebar_bg = theme.sidebar;
+
+        let selected_line = self
+            .selected_line_idx
+            .and_then(|ix| self.lines.get(ix))
+            .cloned();
+        let selected_oid = selected_line.as_ref().map(|l| l.full_oid.clone());
+        let full_file_path = self.request.repo_root.join(&self.request.rel_path);
+        let rel_for_hist = self.request.rel_path.clone();
+        let root_for_hist = self.request.repo_root.clone();
+        let min_ts = self.min_ts;
+        let max_ts = self.max_ts;
+
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .bg(theme.secondary.opacity(0.6))
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(format!(
+                                "Git Blame: {} ({} lines)",
+                                self.request.rel_path,
+                                self.lines.len()
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("btab-hist")
+                                    .xsmall()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .label("File History")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let ws_id = this
+                                            .workbench
+                                            .read(cx)
+                                            .registry
+                                            .active_workspace_id;
+                                        if let Some(ws) = ws_id {
+                                            this.workbench.update(cx, |wb, cx| {
+                                                wb.open_git_history_tab(
+                                                    ws,
+                                                    root_for_hist.clone(),
+                                                    Some(rel_for_hist.clone()),
+                                                    false,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })),
+                            )
+                            .when(full_file_path.is_file(), |h| {
+                                let p_open = full_file_path.clone();
+                                let sel_ln = selected_line.as_ref().map(|l| l.line_number);
+                                h.child(
+                                    Button::new("btab-open")
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .label("Open File")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.workbench.update(cx, |wb, cx| {
+                                                wb.open_file(p_open.clone(), sel_ln, cx);
+                                            });
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("btab-refresh")
+                                    .xsmall()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .label("↻")
+                                    .tooltip("Refresh Git Blame")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reload(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(if self.loading {
+                div()
+                    .flex_1()
+                    .p_4()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Running git blame…")
+                    .into_any_element()
+            } else if let Some(ref err) = self.error {
+                div()
+                    .flex_1()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(err.clone())
+                    .into_any_element()
+            } else if self.lines.is_empty() {
+                div()
+                    .flex_1()
+                    .p_4()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("No blame lines available (file may be untracked or empty).")
+                    .into_any_element()
+            } else {
+                let sel_oid_list = selected_oid.clone();
+                let sel_idx = self.selected_line_idx;
+                let mono = mono_font.clone();
+                uniform_list(
+                    "git-blame-list",
+                    self.lines.len(),
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|ix| {
+                                let line = &this.lines[ix];
+                                let prev_same = ix > 0
+                                    && this
+                                        .lines
+                                        .get(ix - 1)
+                                        .map(|p| p.full_oid == line.full_oid)
+                                        .unwrap_or(false);
+                                let is_exact_sel = sel_idx == Some(ix);
+                                let is_same_commit = sel_oid_list
+                                    .as_deref()
+                                    .map(|o| !o.is_empty() && o == line.full_oid)
+                                    .unwrap_or(false);
+                                let uncommitted = line.is_uncommitted();
+                                let heat_opacity = if uncommitted {
+                                    0.45
+                                } else if max_ts > min_ts && line.timestamp > 0 {
+                                    let ratio = (line.timestamp - min_ts) as f32
+                                        / (max_ts - min_ts) as f32;
+                                    0.12 + ratio.clamp(0.0, 1.0) * 0.65
+                                } else {
+                                    0.25
+                                };
+                                let heat_color = if uncommitted {
+                                    warning.opacity(heat_opacity)
+                                } else {
+                                    info.opacity(heat_opacity)
+                                };
+                                let date_str = if uncommitted {
+                                    "Working".to_string()
+                                } else {
+                                    format_commit_date(line.timestamp)
+                                };
+                                let author_short: String = if uncommitted {
+                                    "Uncommitted".to_string()
+                                } else {
+                                    line.author.chars().take(14).collect()
+                                };
+                                let oid_short = if uncommitted {
+                                    "--------".to_string()
+                                } else {
+                                    line.oid.clone()
+                                };
+
+                                h_flex()
+                                    .id(("blame-row", ix))
+                                    .w_full()
+                                    .h(px(20.0))
+                                    .items_center()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .bg(if is_exact_sel {
+                                        list_active
+                                    } else if is_same_commit {
+                                        primary.opacity(0.09)
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .hover(move |s| s.bg(list_active.opacity(0.75)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_line_idx = Some(ix);
+                                        cx.notify();
+                                    }))
+                                    // Age-heatmap bar
+                                    .child(div().w(px(3.0)).h_full().bg(heat_color))
+                                    // IDEA-style grouped blame gutter
+                                    .child(
+                                        h_flex()
+                                            .w(px(268.0))
+                                            .h_full()
+                                            .px_2()
+                                            .gap_2()
+                                            .items_center()
+                                            .bg(if is_exact_sel {
+                                                list_active
+                                            } else if is_same_commit {
+                                                primary.opacity(0.14)
+                                            } else {
+                                                sidebar_bg
+                                            })
+                                            .border_r_1()
+                                            .border_color(border)
+                                            .overflow_hidden()
+                                            .when(!prev_same, |h| {
+                                                h.child(
+                                                    div()
+                                                        .w(px(62.0))
+                                                        .text_color(if uncommitted {
+                                                            warning
+                                                        } else {
+                                                            info
+                                                        })
+                                                        .child(oid_short),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(74.0))
+                                                        .text_color(muted)
+                                                        .child(date_str),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .truncate()
+                                                        .text_color(muted)
+                                                        .child(author_short),
+                                                )
+                                            })
+                                            .when(prev_same, |h| {
+                                                h.child(
+                                                    div()
+                                                        .text_color(border)
+                                                        .child("│"),
+                                                )
+                                            }),
+                                    )
+                                    // Line number
+                                    .child(
+                                        div()
+                                            .w(px(46.0))
+                                            .px_2()
+                                            .text_right()
+                                            .text_color(muted)
+                                            .child(line.line_number.to_string()),
+                                    )
+                                    // Source line
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .px_2()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(line.line_content.clone()),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(&self.scroll_handle)
+                .flex_1()
+                .size_full()
+                .into_any_element()
+            })
+            .when_some(selected_line, |v, sel| {
+                let uncommitted = sel.is_uncommitted();
+                let oid_full = sel.full_oid.clone();
+                let oid_short = sel.oid.clone();
+                let ln = sel.line_number;
+                let root_c = self.request.repo_root.clone();
+                let rel_c = self.request.rel_path.clone();
+                let root_lh = self.request.repo_root.clone();
+                let rel_lh = self.request.rel_path.clone();
+                let p_jump = self.request.repo_root.join(&self.request.rel_path);
+                let hash_copy = sel.full_oid.clone();
+                let header_line = if uncommitted {
+                    format!("Line {ln} • Not Committed Yet (Working Tree)")
+                } else {
+                    format!(
+                        "Line {ln} • {} • {} • {} — {}",
+                        sel.oid,
+                        sel.author,
+                        format_commit_ts(sel.timestamp),
+                        sel.summary
+                    )
+                };
+
+                v.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .justify_between()
+                        .items_center()
+                        .bg(theme.tab_bar)
+                        .border_t_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate()
+                                .child(header_line),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .when(!uncommitted, |h| {
+                                    h.child(
+                                        Button::new("btab-commit-diff")
+                                            .xsmall()
+                                            .primary()
+                                            .cursor_pointer()
+                                            .label("Show Commit Diff")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.workbench.update(cx, |wb, cx| {
+                                                    wb.open_diff_tab(
+                                                        root_c.clone(),
+                                                        Some(rel_c.clone()),
+                                                        false,
+                                                        oid_full.clone(),
+                                                        oid_short.clone(),
+                                                        DiffTabSource::Commit,
+                                                        cx,
+                                                    );
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btab-copy-hash")
+                                            .xsmall()
+                                            .ghost()
+                                            .cursor_pointer()
+                                            .label("Copy Hash")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    hash_copy.clone(),
+                                                ));
+                                                this.workbench.update(cx, |wb, cx| {
+                                                    wb.set_status("Copied commit hash", cx);
+                                                });
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("btab-line-hist")
+                                        .xsmall()
+                                        .outline()
+                                        .cursor_pointer()
+                                        .label(format!("Line History (L{ln})"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.workbench.update(cx, |wb, cx| {
+                                                wb.open_line_history_tab(
+                                                    root_lh.clone(),
+                                                    rel_lh.clone(),
+                                                    ln,
+                                                    ln,
+                                                    cx,
+                                                );
+                                            });
+                                        })),
+                                )
+                                .when(p_jump.is_file(), |h| {
+                                    h.child(
+                                        Button::new("btab-jump-ed")
+                                            .xsmall()
+                                            .ghost()
+                                            .cursor_pointer()
+                                            .label(format!("Edit L{ln}"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.workbench.update(cx, |wb, cx| {
+                                                    wb.open_file(p_jump.clone(), Some(ln), cx);
+                                                });
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+            })
+    }
+}
+
+/// Request parameters for IntelliJ IDEA-style "Show History for Selection" (`git log -L`).
+#[derive(Debug, Clone)]
+pub struct LineHistoryTabRequest {
+    pub repo_root: PathBuf,
+    pub rel_path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+impl LineHistoryTabRequest {
+    pub fn range_label(&self) -> String {
+        if self.start_line == self.end_line {
+            format!("L{}", self.start_line)
+        } else {
+            format!("L{}–L{}", self.start_line, self.end_line)
+        }
+    }
+
+    pub fn tab_title(&self) -> String {
+        let short = self
+            .rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&self.rel_path);
+        format!("History: {short} ({})", self.range_label())
+    }
+
+    pub fn tab_key(&self) -> PathBuf {
+        PathBuf::from(format!(
+            "linehistory://{}/{}:{}-{}",
+            self.repo_root.display(),
+            self.rel_path,
+            self.start_line,
+            self.end_line
+        ))
+    }
+}
+
+/// Standalone Editor Tab showing the revision history & evolution diffs for a selected line range
+/// (`git log -L start,end:file`), modeled on IntelliJ IDEA's "Show History for Selection".
+pub struct LineHistoryTabView {
+    workbench: Entity<WorkbenchModel>,
+    request: LineHistoryTabRequest,
+    diff_mode: DiffViewMode,
+    entries: Vec<LineHistoryEntry>,
+    selected_idx: usize,
+    loading: bool,
+    error: Option<String>,
+}
+
+impl LineHistoryTabView {
+    pub fn new(
+        workbench: Entity<WorkbenchModel>,
+        request: LineHistoryTabRequest,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let diff_mode = workbench.read(cx).config.git.default_diff_mode;
+        let mut view = Self {
+            workbench,
+            request,
+            diff_mode,
+            entries: Vec::new(),
+            selected_idx: 0,
+            loading: false,
+            error: None,
+        };
+        view.reload(cx);
+        view
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "LINE HISTORY • {} ({}) • {} rev(s)",
+            self.request.rel_path,
+            self.request.range_label(),
+            self.entries.len()
+        )
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let wb = self.workbench.read(cx);
+        let repo = GitRepo::with_backend(
+            self.request.repo_root.clone(),
+            wb.config.git.git_binary.clone(),
+            std::sync::Arc::clone(&wb.backend),
+        );
+        let rel = self.request.rel_path.clone();
+        let start = self.request.start_line;
+        let end = self.request.end_line;
+        self.loading = true;
+        self.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _span = PerfSpan::bg(
+                        "editor.line_history",
+                        format!("{rel}:{start}-{end}"),
+                    );
+                    if !repo.is_valid_repo() {
+                        anyhow::bail!("Not a Git repository");
+                    }
+                    repo.line_history(&rel, start, end, 100)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                match res {
+                    Ok(list) => {
+                        this.entries = list;
+                        this.selected_idx = 0;
+                        this.error = None;
+                    }
+                    Err(err) => {
+                        this.error = Some(format!("{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for LineHistoryTabView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let list_active = theme.list_active;
+        let muted = theme.muted_foreground;
+        let info = theme.info;
+        let border = theme.border;
+        let selected = self.entries.get(self.selected_idx).cloned();
+        let full_file = self.request.repo_root.join(&self.request.rel_path);
+        let start_ln = self.request.start_line;
+
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .bg(theme.secondary.opacity(0.6))
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(format!(
+                                "History for Selection: {} ({}) • {} revision{}",
+                                self.request.rel_path,
+                                self.request.range_label(),
+                                self.entries.len(),
+                                if self.entries.len() == 1 { "" } else { "s" }
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("lhtab-dmode")
+                                    .xsmall()
+                                    .outline()
+                                    .cursor_pointer()
+                                    .label(match self.diff_mode {
+                                        DiffViewMode::SideBySide => "Side-by-Side",
+                                        DiffViewMode::Unified => "Unified",
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.diff_mode = match this.diff_mode {
+                                            DiffViewMode::SideBySide => DiffViewMode::Unified,
+                                            DiffViewMode::Unified => DiffViewMode::SideBySide,
+                                        };
+                                        cx.notify();
+                                    })),
+                            )
+                            .when_some(selected.as_ref(), |h, entry| {
+                                let root_c = self.request.repo_root.clone();
+                                let rel_c = self.request.rel_path.clone();
+                                let oid = entry.oid.clone();
+                                let short = entry.short_oid.clone();
+                                h.child(
+                                    Button::new("lhtab-commit-diff")
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .label("Full Commit Diff")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.workbench.update(cx, |wb, cx| {
+                                                wb.open_diff_tab(
+                                                    root_c.clone(),
+                                                    Some(rel_c.clone()),
+                                                    false,
+                                                    oid.clone(),
+                                                    short.clone(),
+                                                    DiffTabSource::Commit,
+                                                    cx,
+                                                );
+                                            });
+                                        })),
+                                )
+                            })
+                            .when(full_file.is_file(), |h| {
+                                let p_open = full_file.clone();
+                                h.child(
+                                    Button::new("lhtab-open-file")
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .label(format!("Open L{start_ln}"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.workbench.update(cx, |wb, cx| {
+                                                wb.open_file(p_open.clone(), Some(start_ln), cx);
+                                            });
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("lhtab-refresh")
+                                    .xsmall()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .label("↻")
+                                    .tooltip("Refresh Selection History")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reload(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(
+                        // Left: Revisions touching the selected line range
+                        v_flex()
+                            .w(px(340.0))
+                            .h_full()
+                            .bg(theme.sidebar)
+                            .border_r_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .border_b_1()
+                                    .border_color(border)
+                                    .child(format!("Revisions ({})", self.entries.len())),
+                            )
+                            .child(
+                                div()
+                                    .id("lhtab-rev-scroll")
+                                    .flex_1()
+                                    .overflow_y_scroll()
+                                    .p_1()
+                                    .when(self.loading, |d| {
+                                        d.child(
+                                            div()
+                                                .p_3()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("Running git log -L…"),
+                                        )
+                                    })
+                                    .when(
+                                        !self.loading
+                                            && self.entries.is_empty()
+                                            && self.error.is_none(),
+                                        |d| {
+                                            d.child(
+                                                div()
+                                                    .p_3()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child("No revisions found for this line range."),
+                                            )
+                                        },
+                                    )
+                                    .children(self.entries.iter().enumerate().map(|(ix, entry)| {
+                                        let is_sel = ix == self.selected_idx;
+                                        let when = format_commit_ts(entry.timestamp);
+                                        v_flex()
+                                            .id(("lhtab-rev", ix))
+                                            .w_full()
+                                            .px_2()
+                                            .py_1()
+                                            .gap(px(2.0))
+                                            .rounded_sm()
+                                            .border_b_1()
+                                            .border_color(border.opacity(0.35))
+                                            .cursor_pointer()
+                                            .bg(if is_sel {
+                                                list_active
+                                            } else {
+                                                transparent_black()
+                                            })
+                                            .hover(move |s| s.bg(list_active))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.selected_idx = ix;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(info)
+                                                            .child(entry.short_oid.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(when),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .truncate()
+                                                    .child(entry.subject.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .truncate()
+                                                    .child(entry.author_name.clone()),
+                                            )
+                                    })),
+                            ),
+                    )
+                    .child(
+                        // Right: Selected commit details + exact line-range evolution diff
+                        v_flex()
+                            .flex_1()
+                            .h_full()
+                            .overflow_hidden()
+                            .when_some(selected.as_ref(), |v, entry| {
+                                let when = format_commit_ts(entry.timestamp);
+                                let body = entry.body.trim().to_string();
+                                v.child(
+                                    v_flex()
+                                        .px_3()
+                                        .py_2()
+                                        .gap(px(3.0))
+                                        .bg(theme.tab_bar)
+                                        .border_b_1()
+                                        .border_color(border)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(entry.subject.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(format!(
+                                                    "{} • {} <{}> • {}",
+                                                    entry.short_oid,
+                                                    entry.author_name,
+                                                    entry.author_email,
+                                                    when
+                                                )),
+                                        )
+                                        .when(!body.is_empty(), |v| {
+                                            v.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .max_h(px(72.0))
+                                                    .overflow_hidden()
+                                                    .child(body),
+                                            )
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("lhtab-diff-scroll")
+                                    .flex_1()
+                                    .overflow_y_scroll()
+                                    .child(if self.loading {
+                                        div()
+                                            .p_4()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Computing selection history…")
+                                            .into_any_element()
+                                    } else if let Some(ref err) = self.error {
+                                        div()
+                                            .p_4()
+                                            .text_xs()
+                                            .text_color(theme.danger)
+                                            .child(err.clone())
+                                            .into_any_element()
+                                    } else if let Some(entry) = selected {
+                                        if entry.diffs.is_empty() {
+                                            div()
+                                                .p_4()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("No diff hunks for this revision.")
+                                                .into_any_element()
+                                        } else {
+                                            v_flex()
+                                                .w_full()
+                                                .children(entry.diffs.iter().map(|d| {
+                                                    render_file_diff_body(d, self.diff_mode, cx)
+                                                }))
+                                                .into_any_element()
+                                        }
+                                    } else {
+                                        div()
+                                            .p_4()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Select a revision on the left to inspect how these lines changed.")
+                                            .into_any_element()
+                                    }),
                             ),
                     ),
             )
