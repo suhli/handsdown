@@ -6,10 +6,48 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hd_core::DiffViewMode;
 use hd_git::{
-    AlignedRowKind, BranchInfo, DiffLineKind, FileDiff, GitRepo, GraphLayoutState, GraphRow,
-    LogFilter, align_hunk_side_by_side, collapse_unchanged_rows,
+    AlignedRowKind, BranchInfo, CommitDetails, DiffLineKind, FileDiff, GitRepo, GraphLayoutState,
+    GraphRow, LogFilter, align_hunk_side_by_side, collapse_unchanged_rows,
 };
 use std::path::PathBuf;
+
+fn diff_status_and_stats(fd: &FileDiff) -> (&'static str, usize, usize) {
+    let badge = if fd.is_new_file {
+        "A"
+    } else if fd.is_deleted_file {
+        "D"
+    } else if !fd.old_path.is_empty() && fd.old_path != fd.new_path {
+        "R"
+    } else {
+        "M"
+    };
+    let mut adds = 0usize;
+    let mut dels = 0usize;
+    for h in &fd.hunks {
+        for l in &h.lines {
+            match l.kind {
+                DiffLineKind::Added => adds += 1,
+                DiffLineKind::Removed => dels += 1,
+                DiffLineKind::Context => {}
+            }
+        }
+    }
+    (badge, adds, dels)
+}
+
+fn split_rel_path(path: &str) -> (&str, &str) {
+    if let Some((dir, name)) = path.rsplit_once('/') {
+        (name, dir)
+    } else {
+        (path, "")
+    }
+}
+
+fn format_commit_ts(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
 
 /// Shared read-only Side-by-Side / Unified Diff renderer (with inline word-level emphasis &
 /// collapsed unchanged context) used inside Editor Diff tabs, Editor History tabs, and Git panel.
@@ -482,18 +520,25 @@ impl Render for DiffTabView {
                                         .overflow_y_scroll()
                                         .p_1()
                                         .children(self.diffs.iter().enumerate().map(|(ix, fd)| {
-                                            let badge = if fd.is_new_file {
-                                                "A"
-                                            } else if fd.is_deleted_file {
-                                                "D"
-                                            } else {
-                                                "M"
+                                            let (badge, adds, dels) = diff_status_and_stats(fd);
+                                            let badge_color = match badge {
+                                                "A" => theme.success,
+                                                "D" => theme.danger,
+                                                "R" => theme.warning,
+                                                _ => theme.info,
                                             };
+                                            let (fname, dir) = split_rel_path(&fd.new_path);
+                                            let fname = fname.to_string();
+                                            let dir = dir.to_string();
+                                            let full_open = self.request.repo_root.join(&fd.new_path);
+                                            let is_binary = fd.is_binary;
                                             h_flex()
                                                 .id(("dtab-f", ix))
                                                 .px_2()
                                                 .py(px(3.0))
                                                 .gap_1()
+                                                .justify_between()
+                                                .items_center()
                                                 .rounded_sm()
                                                 .cursor_pointer()
                                                 .bg(if ix == sel {
@@ -507,17 +552,82 @@ impl Render for DiffTabView {
                                                     cx.notify();
                                                 }))
                                                 .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.info)
-                                                        .child(badge),
+                                                    h_flex()
+                                                        .flex_1()
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .w(px(12.0))
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(badge_color)
+                                                                .child(badge),
+                                                        )
+                                                        .child(div().text_xs().truncate().child(fname))
+                                                        .when(!dir.is_empty(), |h| {
+                                                            h.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(muted)
+                                                                    .truncate()
+                                                                    .child(dir),
+                                                            )
+                                                        }),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .text_xs()
-                                                        .truncate()
-                                                        .child(fd.new_path.clone()),
+                                                    h_flex()
+                                                        .gap(px(3.0))
+                                                        .items_center()
+                                                        .when(is_binary, |h| {
+                                                            h.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(muted)
+                                                                    .child("BIN"),
+                                                            )
+                                                        })
+                                                        .when(!is_binary && adds > 0, |h| {
+                                                            h.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(theme.success)
+                                                                    .child(format!("+{adds}")),
+                                                            )
+                                                        })
+                                                        .when(!is_binary && dels > 0, |h| {
+                                                            h.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(theme.danger)
+                                                                    .child(format!("-{dels}")),
+                                                            )
+                                                        })
+                                                        .when(full_open.is_file(), |h| {
+                                                            h.child(
+                                                                Button::new(("dtab-f-open", ix))
+                                                                    .xsmall()
+                                                                    .ghost()
+                                                                    .cursor_pointer()
+                                                                    .label("↗")
+                                                                    .tooltip("Open file in Editor")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            let p = full_open.clone();
+                                                                            this.workbench.update(
+                                                                                cx,
+                                                                                |wb, cx| {
+                                                                                    wb.open_file(
+                                                                                        p, None, cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        }),
                                                 )
                                         })),
                                 ),
@@ -659,6 +769,7 @@ pub struct GitHistoryTabView {
     selected_rev: Option<String>,
     selected_label: Option<String>,
     selected_commit_own: bool,
+    selected_commit_details: Option<CommitDetails>,
     diffs: Vec<FileDiff>,
     selected_diff_idx: usize,
     loading_diff: bool,
@@ -688,6 +799,7 @@ impl GitHistoryTabView {
             selected_rev: None,
             selected_label: None,
             selected_commit_own: mode == HistoryPickerMode::History,
+            selected_commit_details: None,
             diffs: Vec::new(),
             selected_diff_idx: 0,
             loading_diff: false,
@@ -834,6 +946,7 @@ impl GitHistoryTabView {
         self.selected_rev = Some(rev.clone());
         self.selected_label = Some(label);
         self.selected_commit_own = commit_own_diff;
+        self.selected_commit_details = None;
         self.loading_diff = true;
         self.diffs.clear();
         self.selected_diff_idx = 0;
@@ -845,18 +958,25 @@ impl GitHistoryTabView {
                 .background_executor()
                 .spawn(async move {
                     let _span = PerfSpan::bg("editor.history_diff", format!("{rev}:{:?}", rel_path));
-                    if commit_own_diff {
-                        repo.diff_commit_path(&rev, rel_path.as_deref())
+                    let details = if commit_own_diff {
+                        repo.commit_details(&rev).ok()
                     } else {
-                        repo.diff_working_path_against_rev(&rev, rel_path.as_deref())
-                    }
+                        None
+                    };
+                    let diffs = if commit_own_diff {
+                        repo.diff_commit_path(&rev, rel_path.as_deref())?
+                    } else {
+                        repo.diff_working_path_against_rev(&rev, rel_path.as_deref())?
+                    };
+                    Ok::<_, anyhow::Error>((diffs, details))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.loading_diff = false;
                 match res {
-                    Ok(list) => {
+                    Ok((list, details)) => {
                         this.diffs = list;
+                        this.selected_commit_details = details;
                         this.selected_diff_idx = 0;
                     }
                     Err(err) => {
@@ -1227,7 +1347,7 @@ impl Render for GitHistoryTabView {
             .text_color(theme.foreground)
             .child(
                 v_flex()
-                    .w(px(430.0))
+                    .w(px(360.0))
                     .h_full()
                     .bg(theme.sidebar)
                     .border_r_1()
@@ -1410,83 +1530,352 @@ impl Render for GitHistoryTabView {
                                     }),
                             ),
                     )
-                    .when(show_multi_files && !self.diffs.is_empty(), |v| {
-                        let sel = self.selected_diff_idx;
-                        v.child(
-                            h_flex()
-                                .id("htab-changed-strip")
-                                .w_full()
-                                .px_2()
-                                .py_1()
-                                .gap_1()
-                                .overflow_x_scroll()
-                                .bg(theme.sidebar)
-                                .border_b_1()
-                                .border_color(theme.border)
-                                .children(self.diffs.iter().enumerate().map(|(ix, fd)| {
-                                    let short = fd
-                                        .new_path
-                                        .rsplit('/')
-                                        .next()
-                                        .unwrap_or(&fd.new_path)
-                                        .to_string();
-                                    div()
-                                        .id(("htab-cf", ix))
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded_sm()
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .bg(if ix == sel {
-                                            list_active
-                                        } else {
-                                            transparent_black()
-                                        })
-                                        .hover(move |s| s.bg(list_active))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_diff_idx = ix;
-                                            cx.notify();
-                                        }))
-                                        .child(short)
-                                })),
-                        )
-                    })
                     .child(
-                        div()
-                            .id("htab-diff-scroll")
+                        h_flex()
                             .flex_1()
-                            .overflow_y_scroll()
-                            .child(if self.loading_diff {
-                                div()
-                                    .p_4()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Computing diff…")
-                                    .into_any_element()
-                            } else if let Some(ref err) = self.error {
-                                div()
-                                    .p_4()
-                                    .text_xs()
-                                    .text_color(theme.danger)
-                                    .child(err.clone())
-                                    .into_any_element()
-                            } else if let Some(ref d) = current_diff {
-                                render_file_diff_body(d, self.diff_mode, cx)
-                            } else if self.selected_rev.is_some() {
-                                div()
-                                    .p_4()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("No differences found.")
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .p_4()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Select a revision from the Commit Graph, a Branch, or a Tag on the left to inspect differences.")
-                                    .into_any_element()
-                            }),
+                            .size_full()
+                            .overflow_hidden()
+                            .when(show_multi_files, |h| {
+                                let sel = self.selected_diff_idx;
+                                let commit_meta = self.selected_commit_details.clone();
+                                let border = theme.border;
+                                let success = theme.success;
+                                let danger = theme.danger;
+                                let warning = theme.warning;
+                                let info = theme.info;
+                                h.child(
+                                    v_flex()
+                                        .w(px(270.0))
+                                        .h_full()
+                                        .bg(theme.sidebar)
+                                        .border_r_1()
+                                        .border_color(border)
+                                        .when_some(commit_meta, |v, det| {
+                                            let when_str = format_commit_ts(det.commit.timestamp);
+                                            let body = det.body.trim().to_string();
+                                            v.child(
+                                                v_flex()
+                                                    .p_2()
+                                                    .gap(px(3.0))
+                                                    .border_b_1()
+                                                    .border_color(border)
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child(det.commit.subject.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(format!(
+                                                                "{} • {} • {}",
+                                                                det.commit.short_oid,
+                                                                det.commit.author_name,
+                                                                when_str
+                                                            )),
+                                                    )
+                                                    .when(!body.is_empty(), |v| {
+                                                        v.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(muted)
+                                                                .max_h(px(60.0))
+                                                                .overflow_hidden()
+                                                                .child(body),
+                                                        )
+                                                    }),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(muted)
+                                                .border_b_1()
+                                                .border_color(border)
+                                                .child(format!(
+                                                    "Changed Files ({})",
+                                                    self.diffs.len()
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("htab-files-scroll")
+                                                .flex_1()
+                                                .overflow_y_scroll()
+                                                .p_1()
+                                                .when(
+                                                    self.diffs.is_empty() && !self.loading_diff,
+                                                    |d| {
+                                                        d.child(
+                                                            div()
+                                                                .p_2()
+                                                                .text_xs()
+                                                                .text_color(muted)
+                                                                .child(if self.selected_rev.is_some() {
+                                                                    "No changed files in scope."
+                                                                } else {
+                                                                    "Select a commit or ref."
+                                                                }),
+                                                        )
+                                                    },
+                                                )
+                                                .children(self.diffs.iter().enumerate().map(
+                                                    |(ix, fd)| {
+                                                        let (badge, adds, dels) =
+                                                            diff_status_and_stats(fd);
+                                                        let badge_color = match badge {
+                                                            "A" => success,
+                                                            "D" => danger,
+                                                            "R" => warning,
+                                                            _ => info,
+                                                        };
+                                                        let (fname, dir) =
+                                                            split_rel_path(&fd.new_path);
+                                                        let fname = fname.to_string();
+                                                        let dir = dir.to_string();
+                                                        let full_open =
+                                                            self.request.repo_root.join(&fd.new_path);
+                                                        let is_binary = fd.is_binary;
+                                                        h_flex()
+                                                            .id(("htab-cf", ix))
+                                                            .w_full()
+                                                            .px_2()
+                                                            .py(px(3.0))
+                                                            .gap_1()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .rounded_sm()
+                                                            .cursor_pointer()
+                                                            .bg(if ix == sel {
+                                                                list_active
+                                                            } else {
+                                                                transparent_black()
+                                                            })
+                                                            .hover(move |s| s.bg(list_active))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.selected_diff_idx = ix;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                h_flex()
+                                                                    .flex_1()
+                                                                    .gap_1()
+                                                                    .items_center()
+                                                                    .overflow_hidden()
+                                                                    .child(
+                                                                        div()
+                                                                            .w(px(12.0))
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(badge_color)
+                                                                            .child(badge),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .truncate()
+                                                                            .child(fname),
+                                                                    )
+                                                                    .when(!dir.is_empty(), |h| {
+                                                                        h.child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(muted)
+                                                                                .truncate()
+                                                                                .child(dir),
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap(px(3.0))
+                                                                    .items_center()
+                                                                    .when(is_binary, |h| {
+                                                                        h.child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(muted)
+                                                                                .child("BIN"),
+                                                                        )
+                                                                    })
+                                                                    .when(
+                                                                        !is_binary && adds > 0,
+                                                                        |h| {
+                                                                            h.child(
+                                                                                div()
+                                                                                    .text_xs()
+                                                                                    .text_color(
+                                                                                        success,
+                                                                                    )
+                                                                                    .child(format!(
+                                                                                        "+{adds}"
+                                                                                    )),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .when(
+                                                                        !is_binary && dels > 0,
+                                                                        |h| {
+                                                                            h.child(
+                                                                                div()
+                                                                                    .text_xs()
+                                                                                    .text_color(
+                                                                                        danger,
+                                                                                    )
+                                                                                    .child(format!(
+                                                                                        "-{dels}"
+                                                                                    )),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .when(full_open.is_file(), |h| {
+                                                                        h.child(
+                                                                            Button::new((
+                                                                                "htab-cf-open",
+                                                                                ix,
+                                                                            ))
+                                                                            .xsmall()
+                                                                            .ghost()
+                                                                            .cursor_pointer()
+                                                                            .label("↗")
+                                                                            .tooltip(
+                                                                                "Open file in Editor",
+                                                                            )
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      _,
+                                                                                      cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    let p = full_open
+                                                                                        .clone();
+                                                                                    this.workbench
+                                                                                        .update(
+                                                                                            cx,
+                                                                                            |wb,
+                                                                                             cx| {
+                                                                                                wb.open_file(
+                                                                                                    p,
+                                                                                                    None,
+                                                                                                    cx,
+                                                                                                );
+                                                                                            },
+                                                                                        );
+                                                                                },
+                                                                            )),
+                                                                        )
+                                                                    }),
+                                                            )
+                                                    },
+                                                )),
+                                        ),
+                                )
+                            })
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .when_some(
+                                        current_diff.as_ref().filter(|_| show_multi_files),
+                                        |v, d| {
+                                            let (badge, adds, dels) = diff_status_and_stats(d);
+                                            let badge_color = match badge {
+                                                "A" => theme.success,
+                                                "D" => theme.danger,
+                                                "R" => theme.warning,
+                                                _ => theme.info,
+                                            };
+                                            v.child(
+                                                h_flex()
+                                                    .px_2()
+                                                    .py(px(3.0))
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .bg(theme.tab_bar)
+                                                    .border_b_1()
+                                                    .border_color(theme.border)
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(badge_color)
+                                                            .child(badge),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .text_xs()
+                                                            .truncate()
+                                                            .child(d.new_path.clone()),
+                                                    )
+                                                    .when(!d.is_binary, |h| {
+                                                        h.child(
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .text_xs()
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(theme.success)
+                                                                        .child(format!("+{adds}")),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(theme.danger)
+                                                                        .child(format!("-{dels}")),
+                                                                ),
+                                                        )
+                                                    }),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .id("htab-diff-scroll")
+                                            .flex_1()
+                                            .overflow_y_scroll()
+                                            .child(if self.loading_diff {
+                                                div()
+                                                    .p_4()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child("Computing diff…")
+                                                    .into_any_element()
+                                            } else if let Some(ref err) = self.error {
+                                                div()
+                                                    .p_4()
+                                                    .text_xs()
+                                                    .text_color(theme.danger)
+                                                    .child(err.clone())
+                                                    .into_any_element()
+                                            } else if let Some(ref d) = current_diff {
+                                                render_file_diff_body(d, self.diff_mode, cx)
+                                            } else if self.selected_rev.is_some() {
+                                                div()
+                                                    .p_4()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child("No differences found.")
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .p_4()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child("Select a revision from the Commit Graph, a Branch, or a Tag on the left to inspect differences.")
+                                                    .into_any_element()
+                                            }),
+                                    ),
+                            ),
                     ),
             )
     }

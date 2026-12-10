@@ -1024,7 +1024,12 @@ impl Render for WorkbenchView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
-                this.select_main(MainViewTab::Settings, cx);
+                let next = if this.active_main == MainViewTab::Settings {
+                    MainViewTab::Editor
+                } else {
+                    MainViewTab::Settings
+                };
+                this.select_main(next, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleTerminal, _, cx| {
                 this.terminal_open = !this.terminal_open;
@@ -1111,7 +1116,6 @@ impl Render for WorkbenchView {
                 let sc_active =
                     self.left_sidebar_open && self.active_sidebar == LeftSidebarTab::SourceControl;
                 let sc_changes = self.source_control.read(cx).total_changes();
-                let ed_active = self.active_main == MainViewTab::Editor;
                 let set_active = self.active_main == MainViewTab::Settings;
                 let term_active = self.terminal_open;
                 let accent = theme.primary;
@@ -1274,17 +1278,6 @@ impl Render for WorkbenchView {
                                             .bg(theme.border),
                                     )
                                     .child(act_wrap(
-                                        ed_active,
-                                        Button::new("act-edit")
-                                            .small()
-                                            .ghost()
-                                            .icon(IconName::Code)
-                                            .tooltip("Editor")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.select_main(MainViewTab::Editor, cx);
-                                            })),
-                                    ))
-                                    .child(act_wrap(
                                         term_active,
                                         Button::new("act-term")
                                             .small()
@@ -1344,7 +1337,12 @@ impl Render for WorkbenchView {
                                             .icon(IconName::Settings)
                                             .tooltip("Settings & Keybindings (Ctrl+,)")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.select_main(MainViewTab::Settings, cx);
+                                                let next = if this.active_main == MainViewTab::Settings {
+                                                    MainViewTab::Editor
+                                                } else {
+                                                    MainViewTab::Settings
+                                                };
+                                                this.select_main(next, cx);
                                             })),
                                     )),
                             ),
