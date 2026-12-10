@@ -97,30 +97,14 @@ impl WorkbenchView {
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&workbench, window, |this, _, ev, _, cx| match ev {
-            WorkbenchEvent::OpenFile { .. } => {
+            WorkbenchEvent::OpenFile { .. }
+            | WorkbenchEvent::OpenDiffTab { .. }
+            | WorkbenchEvent::OpenGitHistoryTab { .. } => {
                 this.active_main = MainViewTab::Editor;
                 cx.notify();
             }
             WorkbenchEvent::OpenTerminalAt { .. } => {
                 this.terminal_open = true;
-                cx.notify();
-            }
-            WorkbenchEvent::OpenGitForWorkspace => {
-                this.active_main = MainViewTab::Git;
-                this.git.update(cx, |g, cx| g.refresh_all(cx));
-                cx.notify();
-            }
-            WorkbenchEvent::OpenGitFileHistory { rel_path } => {
-                this.active_main = MainViewTab::Git;
-                let rp = rel_path.clone();
-                this.git.update(cx, |g, cx| g.open_file_history_compare(rp, cx));
-                cx.notify();
-            }
-            WorkbenchEvent::OpenGitDiffWith { rel_path, target } => {
-                this.active_main = MainViewTab::Git;
-                let rp = rel_path.clone();
-                let tgt = *target;
-                this.git.update(cx, |g, cx| g.open_diff_with_picker(rp, tgt, cx));
                 cx.notify();
             }
             _ => {}

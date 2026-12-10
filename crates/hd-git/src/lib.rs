@@ -139,5 +139,13 @@ mod integration_tests {
             .diff_working_file_against_rev(root_oid, "lib.rs")
             .unwrap();
         assert!(!vs_root.hunks.is_empty());
+
+        // Directory / repo-level diff_working_path_against_rev & diff_commit_path
+        let repo_vs_root = repo
+            .diff_working_path_against_rev(root_oid, None)
+            .unwrap();
+        assert!(!repo_vs_root.is_empty());
+        let commit_all = repo.diff_commit_path(root_oid, None).unwrap();
+        assert!(!commit_all.is_empty());
     }
 }

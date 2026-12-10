@@ -35,13 +35,19 @@ pub enum WorkbenchEvent {
         title: String,
         env: WorkspaceEnv,
     },
-    OpenGitForWorkspace,
-    OpenGitFileHistory {
-        rel_path: String,
+    OpenDiffTab {
+        repo_root: PathBuf,
+        rel_path: Option<String>,
+        is_dir: bool,
+        rev: String,
+        rev_label: String,
+        commit_own_diff: bool,
     },
-    OpenGitDiffWith {
-        rel_path: String,
-        target: GitDiffTargetKind,
+    OpenGitHistoryTab {
+        repo_root: PathBuf,
+        rel_path: Option<String>,
+        is_dir: bool,
+        target: Option<GitDiffTargetKind>,
     },
     RunCommandInTerminal {
         command: String,
@@ -462,30 +468,74 @@ impl WorkbenchModel {
         cx.emit(WorkbenchEvent::OpenTerminalAt { cwd, title, env });
     }
 
-    pub fn open_git_for_workspace(&mut self, workspace_id: uuid::Uuid, cx: &mut Context<Self>) {
-        self.switch_workspace(workspace_id, cx);
-        cx.emit(WorkbenchEvent::OpenGitForWorkspace);
+    pub fn open_diff_tab(
+        &mut self,
+        repo_root: PathBuf,
+        rel_path: Option<String>,
+        is_dir: bool,
+        rev: String,
+        rev_label: String,
+        commit_own_diff: bool,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(WorkbenchEvent::OpenDiffTab {
+            repo_root,
+            rel_path,
+            is_dir,
+            rev,
+            rev_label,
+            commit_own_diff,
+        });
     }
 
-    pub fn open_git_file_history(
+    /// Opens a Git History tab inside Editor for either a File, SubFolder, or Directory Workspace.
+    pub fn open_git_history_tab(
         &mut self,
         workspace_id: uuid::Uuid,
-        rel_path: String,
+        repo_root: PathBuf,
+        rel_path: Option<String>,
+        is_dir: bool,
         cx: &mut Context<Self>,
     ) {
         self.switch_workspace(workspace_id, cx);
-        cx.emit(WorkbenchEvent::OpenGitFileHistory { rel_path });
+        cx.emit(WorkbenchEvent::OpenGitHistoryTab {
+            repo_root,
+            rel_path,
+            is_dir,
+            target: None,
+        });
     }
 
-    pub fn open_git_diff_with(
+    /// Opens a `Diff with...` tab inside Editor for either a File, SubFolder, or Directory Workspace:
+    /// - `Head`: directly opens a Diff Tab comparing Working Tree against `HEAD`
+    /// - `RevisionGraph` / `Branch` / `Tag`: opens a Git History / Revision Graph Compare Tab
+    pub fn open_git_diff_with_tab(
         &mut self,
         workspace_id: uuid::Uuid,
-        rel_path: String,
+        repo_root: PathBuf,
+        rel_path: Option<String>,
+        is_dir: bool,
         target: GitDiffTargetKind,
         cx: &mut Context<Self>,
     ) {
         self.switch_workspace(workspace_id, cx);
-        cx.emit(WorkbenchEvent::OpenGitDiffWith { rel_path, target });
+        if target == GitDiffTargetKind::Head {
+            cx.emit(WorkbenchEvent::OpenDiffTab {
+                repo_root,
+                rel_path,
+                is_dir,
+                rev: "HEAD".into(),
+                rev_label: "HEAD".into(),
+                commit_own_diff: false,
+            });
+        } else {
+            cx.emit(WorkbenchEvent::OpenGitHistoryTab {
+                repo_root,
+                rel_path,
+                is_dir,
+                target: Some(target),
+            });
+        }
     }
 
     pub fn create_workspace_group(

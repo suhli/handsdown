@@ -1,8 +1,12 @@
+use crate::panels::git_views::{
+    DiffTabRequest, DiffTabView, GitHistoryTabRequest, GitHistoryTabView, HistoryPickerMode,
+};
 use crate::state::{WorkbenchEvent, WorkbenchModel};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, Position};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hd_core::CancelToken;
@@ -32,6 +36,8 @@ pub enum TabBody {
     Binary {
         size_bytes: u64,
     },
+    Diff(Entity<DiffTabView>),
+    GitHistory(Entity<GitHistoryTabView>),
 }
 
 pub struct OpenTab {
@@ -100,6 +106,48 @@ impl EditorPanel {
             match event {
                 WorkbenchEvent::OpenFile { path, line } => {
                     this.open_path(path.clone(), *line, window, cx);
+                }
+                WorkbenchEvent::OpenDiffTab {
+                    repo_root,
+                    rel_path,
+                    is_dir,
+                    rev,
+                    rev_label,
+                    commit_own_diff,
+                } => {
+                    this.open_diff_tab(
+                        DiffTabRequest {
+                            repo_root: repo_root.clone(),
+                            rel_path: rel_path.clone(),
+                            is_dir: *is_dir,
+                            rev: rev.clone(),
+                            rev_label: rev_label.clone(),
+                            commit_own_diff: *commit_own_diff,
+                        },
+                        cx,
+                    );
+                }
+                WorkbenchEvent::OpenGitHistoryTab {
+                    repo_root,
+                    rel_path,
+                    is_dir,
+                    target,
+                } => {
+                    let req = match target {
+                        Some(tgt) => GitHistoryTabRequest::from_diff_target(
+                            repo_root.clone(),
+                            rel_path.clone(),
+                            *is_dir,
+                            *tgt,
+                        ),
+                        None => GitHistoryTabRequest {
+                            repo_root: repo_root.clone(),
+                            rel_path: rel_path.clone(),
+                            is_dir: *is_dir,
+                            initial_mode: HistoryPickerMode::History,
+                        },
+                    };
+                    this.open_git_history_tab(req, cx);
                 }
                 WorkbenchEvent::FsChanged(batch) => {
                     this.handle_external_changes(&batch.modified_paths, window, cx);
@@ -182,7 +230,74 @@ impl EditorPanel {
                 1,
                 1,
             )),
+            TabBody::Diff(view) => Some((
+                view.read(cx).summary(),
+                tab.title.clone(),
+                1,
+                1,
+            )),
+            TabBody::GitHistory(view) => Some((
+                view.read(cx).summary(),
+                tab.title.clone(),
+                1,
+                1,
+            )),
         }
+    }
+
+    /// Opens (or activates if already open) a standalone Diff tab inside EditorPanel.
+    pub fn open_diff_tab(&mut self, request: DiffTabRequest, cx: &mut Context<Self>) {
+        let key = request.tab_key();
+        if let Some(existing_ix) = self.tabs.iter().position(|t| t.path == key) {
+            self.active_index = Some(existing_ix);
+            if let Some(TabBody::Diff(view)) = self.tabs.get(existing_ix).map(|t| &t.body) {
+                view.update(cx, |v, cx| v.reload(cx));
+            }
+            self.sync_open_count(cx);
+            cx.notify();
+            return;
+        }
+        let title = request.tab_title();
+        let wb = self.workbench.clone();
+        let view = cx.new(|cx| DiffTabView::new(wb, request, cx));
+        self.tabs.push(OpenTab {
+            path: key,
+            title,
+            is_untitled: true,
+            body: TabBody::Diff(view),
+        });
+        self.active_index = Some(self.tabs.len() - 1);
+        self.status_notice = None;
+        self.sync_open_count(cx);
+        cx.notify();
+    }
+
+    /// Opens (or replaces/activates) a Git History / Revision Graph Compare tab inside EditorPanel.
+    pub fn open_git_history_tab(
+        &mut self,
+        request: GitHistoryTabRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let key = request.tab_key();
+        let title = request.tab_title();
+        let wb = self.workbench.clone();
+        let view = cx.new(|cx| GitHistoryTabView::new(wb, request, cx));
+        if let Some(existing_ix) = self.tabs.iter().position(|t| t.path == key) {
+            self.tabs[existing_ix].title = title;
+            self.tabs[existing_ix].body = TabBody::GitHistory(view);
+            self.active_index = Some(existing_ix);
+        } else {
+            self.tabs.push(OpenTab {
+                path: key,
+                title,
+                is_untitled: true,
+                body: TabBody::GitHistory(view),
+            });
+            self.active_index = Some(self.tabs.len() - 1);
+        }
+        self.status_notice = None;
+        self.sync_open_count(cx);
+        cx.notify();
     }
 
     pub fn open_path(
@@ -611,7 +726,7 @@ impl EditorPanel {
                     *visible_lines = lines;
                 }
             }
-            TabBody::Binary { .. } => {}
+            TabBody::Binary { .. } | TabBody::Diff(_) | TabBody::GitHistory(_) => {}
         }
         cx.notify();
     }
@@ -778,6 +893,10 @@ impl Render for EditorPanel {
             .and_then(|i| self.tabs.get(i))
             .map(|t| matches!(t.body, TabBody::Code { external_conflict: true, .. }))
             .unwrap_or(false);
+        let is_code_or_large = active_ix
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| matches!(t.body, TabBody::Code { .. } | TabBody::LargeFile { .. }))
+            .unwrap_or(false);
 
         v_flex()
             .size_full()
@@ -817,6 +936,11 @@ impl Render for EditorPanel {
                                 } else {
                                     tab.title.clone()
                                 };
+                                let tab_icon: Option<IconName> = match &tab.body {
+                                    TabBody::Diff(_) => Some(IconName::GitCompare),
+                                    TabBody::GitHistory(_) => Some(IconName::GitBranch),
+                                    _ => None,
+                                };
                                 h_flex()
                                     .id(("ed-tab", ix))
                                     .px_2()
@@ -843,6 +967,9 @@ impl Render for EditorPanel {
                                             this.close_tab(ix, cx);
                                         }),
                                     )
+                                    .when_some(tab_icon, |h, icon| {
+                                        h.child(Icon::new(icon).xsmall().text_color(theme.info))
+                                    })
                                     .child(div().text_xs().child(label))
                                     .child(
                                         Button::new(("ed-tab-close", ix))
@@ -856,69 +983,71 @@ impl Render for EditorPanel {
                                     )
                             })),
                     )
-                    .child(
-                        h_flex()
-                            .px_1()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                Button::new("ed-save")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Save")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_active(false, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("ed-fmt")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Fmt")
-                                    .tooltip("Format Document via configured external formatter")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.format_active(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("ed-goto")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label(":Line")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_goto_bar(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("ed-outline")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label(if self.show_outline { "[Outline]" } else { "Outline" })
-                                    .tooltip("On-demand Symbol Outline for current file")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_outline = !this.show_outline;
-                                        if this.show_outline {
-                                            this.refresh_outline(cx);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("ed-copy-ref")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Copy Ref")
-                                    .tooltip("Copy path:line:col")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.copy_active_file_ref(cx);
-                                    })),
-                            ),
-                    ),
+                    .when(is_code_or_large, |h| {
+                        h.child(
+                            h_flex()
+                                .px_1()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new("ed-save")
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .label("Save")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_active(false, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-fmt")
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .label("Fmt")
+                                        .tooltip("Format Document via configured external formatter")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.format_active(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-goto")
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .label(":Line")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_goto_bar(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-outline")
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .label(if self.show_outline { "[Outline]" } else { "Outline" })
+                                        .tooltip("On-demand Symbol Outline for current file")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_outline = !this.show_outline;
+                                            if this.show_outline {
+                                                this.refresh_outline(cx);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ed-copy-ref")
+                                        .xsmall()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .label("Copy Ref")
+                                        .tooltip("Copy path:line:col")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.copy_active_file_ref(cx);
+                                        })),
+                                ),
+                        )
+                    }),
             )
             .when(self.show_goto_bar, |this| {
                 this.child(
@@ -1231,6 +1360,18 @@ impl Render for EditorPanel {
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(format!("Binary file ({size_bytes} bytes) — editing disabled."))
+                        .into_any_element(),
+                    TabBody::Diff(view) => div()
+                        .flex_1()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(view.clone())
+                        .into_any_element(),
+                    TabBody::GitHistory(view) => div()
+                        .flex_1()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(view.clone())
                         .into_any_element(),
                 },
             })

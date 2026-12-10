@@ -1221,6 +1221,114 @@ impl ExplorerPanel {
                 actions.push(make_item($id, $label, $danger, $cb, cx));
             };
         }
+        macro_rules! push_git_history_and_diff {
+            ($ws_id:expr, $repo_root:expr, $rel_opt:expr, $is_dir:expr, $prefix:expr) => {{
+                let root_hist = $repo_root.clone();
+                let rel_hist: Option<String> = $rel_opt.clone();
+                let is_dir_h: bool = $is_dir;
+                let ws_h = $ws_id;
+                add_item!(
+                    concat!($prefix, "-git-hist"),
+                    "Git: Show History".into(),
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.open_git_history_tab(
+                                ws_h,
+                                root_hist.clone(),
+                                rel_hist.clone(),
+                                is_dir_h,
+                                cx,
+                            );
+                        });
+                    }),
+                );
+
+                actions.push(
+                    h_flex()
+                        .id(concat!($prefix, "-diff-with-toggle"))
+                        .px_2()
+                        .py_1()
+                        .justify_between()
+                        .items_center()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(fg_col)
+                        .cursor_pointer()
+                        .bg(if diff_sub_open {
+                            list_active
+                        } else {
+                            transparent_black()
+                        })
+                        .hover(move |s| s.bg(list_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(cm) = this.context_menu.as_mut() {
+                                    cm.diff_submenu_open = !cm.diff_submenu_open;
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child("Git: Diff with...")
+                        .child(
+                            div()
+                                .text_color(muted_col)
+                                .child(if diff_sub_open { "▾" } else { "▸" }),
+                        )
+                        .into_any_element(),
+                );
+
+                if diff_sub_open {
+                    let sub_targets: [(&'static str, &'static str, GitDiffTargetKind); 4] = [
+                        (
+                            concat!($prefix, "-diff-head"),
+                            "  ↳ HEAD (Working Tree)",
+                            GitDiffTargetKind::Head,
+                        ),
+                        (
+                            concat!($prefix, "-diff-rev"),
+                            "  ↳ Specific Revision (Graph)...",
+                            GitDiffTargetKind::RevisionGraph,
+                        ),
+                        (
+                            concat!($prefix, "-diff-br"),
+                            "  ↳ Branch...",
+                            GitDiffTargetKind::Branch,
+                        ),
+                        (
+                            concat!($prefix, "-diff-tag"),
+                            "  ↳ Tag...",
+                            GitDiffTargetKind::Tag,
+                        ),
+                    ];
+                    for (sid, slabel, kind) in sub_targets {
+                        let root_d = $repo_root.clone();
+                        let rel_d: Option<String> = $rel_opt.clone();
+                        let is_dir_d: bool = $is_dir;
+                        let ws_d = $ws_id;
+                        add_item!(
+                            sid,
+                            slabel.into(),
+                            false,
+                            Box::new(move |this, _, cx| {
+                                this.workbench.update(cx, |wb, cx| {
+                                    wb.open_git_diff_with_tab(
+                                        ws_d,
+                                        root_d.clone(),
+                                        rel_d.clone(),
+                                        is_dir_d,
+                                        kind,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        );
+                    }
+                }
+            }};
+        }
 
         match menu.target {
             ContextTarget::DirectoryWorkspace {
@@ -1242,16 +1350,8 @@ impl ExplorerPanel {
                         });
                     }),
                 );
-                add_item!(
-                    "ctx-open-git",
-                    "View Git Info".into(),
-                    false,
-                    Box::new(move |this, _, cx| {
-                        this.workbench.update(cx, |wb, cx| {
-                            wb.open_git_for_workspace(workspace_id, cx);
-                        });
-                    }),
-                );
+                let ws_none_rel: Option<String> = None;
+                push_git_history_and_diff!(workspace_id, path, ws_none_rel, true, "ctx-ws");
                 let p_nf = path.clone();
                 let e_nf = env.clone();
                 add_item!(
@@ -1459,12 +1559,13 @@ impl ExplorerPanel {
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
+                let rel_str_cp = rel_str.clone();
                 add_item!(
                     "ctx-sub-cp-rel",
                     "Copy Relative Path".into(),
                     false,
                     Box::new(move |this, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(rel_str.clone()));
+                        cx.write_to_clipboard(ClipboardItem::new_string(rel_str_cp.clone()));
                         this.workbench.update(cx, |wb, cx| {
                             wb.set_status("Copied relative path", cx);
                         });
@@ -1493,15 +1594,13 @@ impl ExplorerPanel {
                         });
                     }),
                 );
-                add_item!(
-                    "ctx-sub-git",
-                    "View Git Info".into(),
-                    false,
-                    Box::new(move |this, _, cx| {
-                        this.workbench.update(cx, |wb, cx| {
-                            wb.open_git_for_workspace(workspace_id, cx);
-                        });
-                    }),
+                let sub_rel_opt = Some(rel_str);
+                push_git_history_and_diff!(
+                    workspace_id,
+                    workspace_root,
+                    sub_rel_opt,
+                    true,
+                    "ctx-sub"
                 );
                 let p_ref = path.clone();
                 let e_ref = env.clone();
@@ -1643,82 +1742,16 @@ impl ExplorerPanel {
                     }),
                 );
 
-                // Git File Actions + Diff with... submenu
+                // Git File Actions + Diff with... submenu (opens directly as Editor tabs!)
                 actions.push(div().my(px(2.0)).h(px(1.0)).w_full().bg(border_col).into_any_element());
-                let rel_hist = rel_path.clone();
-                add_item!(
-                    "ctx-file-git-hist",
-                    "Git: Show File History".into(),
+                let file_rel_opt = Some(rel_path);
+                push_git_history_and_diff!(
+                    workspace_id,
+                    workspace_root,
+                    file_rel_opt,
                     false,
-                    Box::new(move |this, _, cx| {
-                        this.workbench.update(cx, |wb, cx| {
-                            wb.open_git_file_history(workspace_id, rel_hist.clone(), cx);
-                        });
-                    }),
+                    "ctx-file"
                 );
-
-                // Expandable "Git: Diff with... ▸" submenu item (does NOT close context menu on click!)
-                actions.push(
-                    h_flex()
-                        .id("ctx-file-diff-with-toggle")
-                        .px_2()
-                        .py_1()
-                        .justify_between()
-                        .items_center()
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(fg_col)
-                        .cursor_pointer()
-                        .bg(if diff_sub_open {
-                            list_active
-                        } else {
-                            transparent_black()
-                        })
-                        .hover(move |s| s.bg(list_active))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(cm) = this.context_menu.as_mut() {
-                                    cm.diff_submenu_open = !cm.diff_submenu_open;
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .child("Git: Diff with...")
-                        .child(
-                            div()
-                                .text_color(muted_col)
-                                .child(if diff_sub_open { "▾" } else { "▸" }),
-                        )
-                        .into_any_element(),
-                );
-
-                if diff_sub_open {
-                    let sub_targets: [(&'static str, &'static str, GitDiffTargetKind); 4] = [
-                        ("ctx-diff-head", "  ↳ HEAD (Working Tree)", GitDiffTargetKind::Head),
-                        (
-                            "ctx-diff-rev",
-                            "  ↳ Specific Revision (Graph)...",
-                            GitDiffTargetKind::RevisionGraph,
-                        ),
-                        ("ctx-diff-br", "  ↳ Branch...", GitDiffTargetKind::Branch),
-                        ("ctx-diff-tag", "  ↳ Tag...", GitDiffTargetKind::Tag),
-                    ];
-                    for (sid, slabel, kind) in sub_targets {
-                        let rel_d = rel_path.clone();
-                        add_item!(
-                            sid,
-                            slabel.into(),
-                            false,
-                            Box::new(move |this, _, cx| {
-                                this.workbench.update(cx, |wb, cx| {
-                                    wb.open_git_diff_with(workspace_id, rel_d.clone(), kind, cx);
-                                });
-                            }),
-                        );
-                    }
-                }
 
                 actions.push(div().my(px(2.0)).h(px(1.0)).w_full().bg(border_col).into_any_element());
                 let p_del = path.clone();

@@ -205,16 +205,7 @@ impl GitRepo {
 
     /// Returns the diff introduced by commit `oid` for a single `path` (handles root commits too).
     pub fn diff_commit_file(&self, oid: &str, path: &str) -> Result<FileDiff> {
-        let raw = self.run_checked(&[
-            "show",
-            "--no-color",
-            "--unified=3",
-            "--format=",
-            oid,
-            "--",
-            path,
-        ])?;
-        let mut diffs = parse_unified_diff(&raw);
+        let mut diffs = self.diff_commit_path(oid, Some(path))?;
         if let Some(d) = diffs.pop() {
             Ok(d)
         } else {
@@ -227,6 +218,56 @@ impl GitRepo {
                 hunks: Vec::new(),
             })
         }
+    }
+
+    /// Compares a specific revision (commit hash, branch, tag, or `HEAD`) against the
+    /// current working tree for either a single file, a subdirectory, or the whole repo (`None`).
+    pub fn diff_working_path_against_rev(
+        &self,
+        rev: &str,
+        rel_path: Option<&str>,
+    ) -> Result<Vec<FileDiff>> {
+        let clean_path = rel_path.map(str::trim).filter(|p| !p.is_empty() && *p != ".");
+        let mut args = vec!["diff", "--no-color", "--unified=3", rev];
+        if let Some(p) = clean_path {
+            args.push("--");
+            args.push(p);
+        }
+        let out = self.run(&args)?;
+        if !out.success() {
+            anyhow::bail!(
+                "git diff {} failed: {}",
+                rev,
+                out.stderr_string().trim()
+            );
+        }
+        let diffs = parse_unified_diff(&out.stdout_string());
+        if !diffs.is_empty() {
+            return Ok(diffs);
+        }
+        // Single-file untracked/new/deleted fallback when git diff returns empty
+        if let Some(p) = clean_path {
+            let full = self.root().join(p);
+            if !full.is_dir() {
+                let single = self.diff_working_file_against_rev(rev, p)?;
+                if !single.hunks.is_empty() || single.is_new_file || single.is_deleted_file {
+                    return Ok(vec![single]);
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Returns all file diffs introduced by commit `oid`, optionally scoped to a file or directory `rel_path`.
+    pub fn diff_commit_path(&self, oid: &str, rel_path: Option<&str>) -> Result<Vec<FileDiff>> {
+        let clean_path = rel_path.map(str::trim).filter(|p| !p.is_empty() && *p != ".");
+        let mut args = vec!["show", "--no-color", "--unified=3", "--format=", oid];
+        if let Some(p) = clean_path {
+            args.push("--");
+            args.push(p);
+        }
+        let raw = self.run_checked(&args)?;
+        Ok(parse_unified_diff(&raw))
     }
 }
 
