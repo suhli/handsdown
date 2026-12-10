@@ -2,6 +2,7 @@ use crate::state::{WorkbenchEvent, WorkbenchModel};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -93,9 +94,9 @@ impl Render for SettingsPanel {
         let kb_filter = self.kb_filter_input.read(cx).value().to_lowercase();
 
         div()
-            .id("settings-scroll")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
+            .id("settings-scroll")
             .bg(theme.background)
             .text_color(theme.foreground)
             .p_4()

@@ -6,6 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -2516,9 +2517,10 @@ impl Render for ExplorerPanel {
             })
             .child(
                 div()
-                    .id("workspace-sidebar-scroll")
                     .flex_1()
-                    .overflow_y_scroll()
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .id("workspace-sidebar-scroll")
                     .p_1()
                     .child(tree_body),
             )

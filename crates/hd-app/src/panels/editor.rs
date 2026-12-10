@@ -11,6 +11,7 @@ use gpui_kit::component::input::{
     Copy as EditorCopy, Cut as EditorCut, Editor, EditorState, Input, InputEvent, InputState,
     Paste as EditorPaste, Position, SelectAll as EditorSelectAll,
 };
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -1986,9 +1987,10 @@ impl Render for EditorPanel {
                                     )
                                     .child(
                                         div()
-                                            .id("ed-outline-scroll")
                                             .flex_1()
-                                            .overflow_y_scroll()
+                                            .size_full()
+                                            .overflow_y_scrollbar()
+                                            .id("ed-outline-scroll")
                                             .p_1()
                                             .children(syms.into_iter().enumerate().map(
                                                 |(si, sym)| {
@@ -2130,9 +2132,10 @@ impl Render for EditorPanel {
                             })
                             .child(
                                 div()
-                                    .id("large-file-body")
                                     .flex_1()
-                                    .overflow_y_scroll()
+                                    .size_full()
+                                    .overflow_scrollbar()
+                                    .id("large-file-body")
                                     .p_2()
                                     .font_family(self.workbench.read(cx).config.appearance.mono_font_family.clone())
                                     .children(lines_clone.into_iter().map(|line| {
@@ -2142,15 +2145,22 @@ impl Render for EditorPanel {
                                             String::new()
                                         };
                                         h_flex()
+                                            .min_w_full()
                                             .gap_2()
                                             .text_xs()
                                             .child(
                                                 div()
                                                     .w(px(64.0))
+                                                    .flex_shrink_0()
                                                     .text_color(theme.muted_foreground)
                                                     .child(format!("{:>7}", line.line_number)),
                                             )
-                                            .child(div().flex_1().child(format!("{}{}", line.text, suffix)))
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .pr_4()
+                                                    .child(format!("{}{}", line.text, suffix)),
+                                            )
                                     })),
                             )
                             .into_any_element()

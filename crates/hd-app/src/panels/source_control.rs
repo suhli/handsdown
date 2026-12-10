@@ -3,6 +3,7 @@ use crate::state::{DiffTabSource, GitViewKind, WorkbenchEvent, WorkbenchModel};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -796,9 +797,10 @@ impl Render for SourceControlPanel {
             .child(
                 // Scrollable collapsible sections: Staged Changes, Changes, Stashes
                 div()
-                    .id("sc-scroll")
                     .flex_1()
-                    .overflow_y_scroll()
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .id("sc-scroll")
                     .child(
                         // --- Section 1: Staged Changes ---
                         v_flex()

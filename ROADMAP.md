@@ -53,7 +53,8 @@
 - [x] On-demand Performance Diagnostics readout (startup ms, dir cache hits/misses, watcher batches, open editors, active terminals)
 - [x] Deferred post-first-frame ConPTY initialization + adaptive-backoff (16ms→250ms) background ticker
 - [x] Release build (`target/release/handsdown.exe`) verified and benchmarked on Windows 11
-- [ ] macOS & Linux CI build/packaging and interactive UI polish passes
+- [x] Interactive UI polish pass: VS Code-style Source Control sidebar (Stage/Commit/Stash list), cascading floating context submenus, virtualized Git Blame tab, IDEA-style Editor right-click Selection History (`git log -L`), bidirectional Diff/Blame/Large-File scrolling with native Scrollbars, and `h_resizable` inner split panes
+- [ ] macOS & Linux CI build/packaging and cross-platform verification
 
 ## Measured Release Benchmarks (Windows 11 x64, Empty Workspace)
 

@@ -3,6 +3,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -687,9 +688,10 @@ impl Render for SearchPanel {
             )
             .child(
                 div()
-                    .id("search-results-scroll")
                     .flex_1()
-                    .overflow_y_scroll()
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .id("search-results-scroll")
                     .p_1()
                     .when(!self.replace_preview.is_empty(), |this| {
                         this.child(

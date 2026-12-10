@@ -4,6 +4,7 @@ use crate::state::{DiffTabSource, WorkbenchEvent, WorkbenchModel};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -63,6 +64,7 @@ pub struct GitPanel {
     tags: Vec<String>,
     graph_state: GraphLayoutState,
     graph_rows: Vec<GraphRow>,
+    graph_scroll_handle: UniformListScrollHandle,
     selected_commit: Option<CommitDetails>,
     selected_commit_file: Option<String>,
     commit_file_diff: Option<FileDiff>,
@@ -185,6 +187,7 @@ impl GitPanel {
             tags: Vec::new(),
             graph_state: GraphLayoutState::new(),
             graph_rows: Vec::new(),
+            graph_scroll_handle: UniformListScrollHandle::new(),
             selected_commit: None,
             selected_commit_file: None,
             commit_file_diff: None,
@@ -1014,9 +1017,10 @@ impl GitPanel {
                 )
                 .child(
                     div()
-                        .id("git-blame-scroll")
                         .flex_1()
-                        .overflow_y_scroll()
+                        .size_full()
+                        .overflow_y_scrollbar()
+                        .id("git-blame-scroll")
                         .p_2()
                         .font_family(mono_font)
                         .text_xs()
@@ -1075,9 +1079,10 @@ impl GitPanel {
                 )
                 .child(
                     div()
-                        .id("git-fhist-scroll")
                         .flex_1()
-                        .overflow_y_scroll()
+                        .size_full()
+                        .overflow_y_scrollbar()
+                        .id("git-fhist-scroll")
                         .p_2()
                         .text_xs()
                         .children(hist_rows.iter().map(|r| {
@@ -1198,11 +1203,42 @@ impl GitPanel {
                             ),
                     ),
             )
-            .child(
+            .child({
+                let mut max_left_chars = 0usize;
+                let mut max_right_chars = 0usize;
+                if self.diff_mode == DiffViewMode::SideBySide {
+                    for h in &diff.hunks {
+                        for l in &h.lines {
+                            let len = l.content.chars().count();
+                            match l.kind {
+                                DiffLineKind::Removed => max_left_chars = max_left_chars.max(len),
+                                DiffLineKind::Added => max_right_chars = max_right_chars.max(len),
+                                DiffLineKind::Context => {
+                                    max_left_chars = max_left_chars.max(len);
+                                    max_right_chars = max_right_chars.max(len);
+                                }
+                            }
+                        }
+                    }
+                }
+                let left_empty = max_left_chars == 0;
+                let right_empty = max_right_chars == 0;
+                let left_min_w = if left_empty {
+                    64.0
+                } else {
+                    (max_left_chars as f32 * 7.8 + 60.0).max(260.0)
+                };
+                let right_min_w = if right_empty {
+                    64.0
+                } else {
+                    (max_right_chars as f32 * 7.8 + 60.0).max(260.0)
+                };
+
                 div()
-                    .id("git-diff-scroll")
                     .flex_1()
-                    .overflow_y_scroll()
+                    .size_full()
+                    .overflow_scrollbar()
+                    .id("git-diff-scroll")
                     .font_family(mono_font)
                     .text_xs()
                     .children(diff.hunks.iter().enumerate().map(|(hi, hunk)| {
@@ -1224,9 +1260,11 @@ impl GitPanel {
                         };
 
                         v_flex()
+                            .min_w_full()
                             .mb_2()
                             .child(
                                 h_flex()
+                                    .min_w_full()
                                     .px_2()
                                     .py(px(2.0))
                                     .justify_between()
@@ -1318,6 +1356,7 @@ impl GitPanel {
                             )
                             .child(match self.diff_mode {
                                 DiffViewMode::Unified => v_flex()
+                                    .min_w_full()
                                     .children(hunk.lines.iter().enumerate().map(|(li, line)| {
                                         let selectable = line.kind != DiffLineKind::Context;
                                         let checked = self
@@ -1337,6 +1376,7 @@ impl GitPanel {
                                         };
                                         h_flex()
                                             .id(("uni-ln", hi * 10000 + li))
+                                            .min_w_full()
                                             .px_2()
                                             .bg(if checked {
                                                 theme.primary.opacity(0.22)
@@ -1359,19 +1399,22 @@ impl GitPanel {
                                                 ))
                                             })
                                             .child(
-                                                div().w(px(22.0)).text_color(theme.info).child(
-                                                    if !selectable {
+                                                div()
+                                                    .w(px(22.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme.info)
+                                                    .child(if !selectable {
                                                         "   "
                                                     } else if checked {
                                                         "[x]"
                                                     } else {
                                                         "[ ]"
-                                                    },
-                                                ),
+                                                    }),
                                             )
                                             .child(
                                                 div()
                                                     .w(px(34.0))
+                                                    .flex_shrink_0()
                                                     .text_color(theme.muted_foreground)
                                                     .child(
                                                         line.old_line
@@ -1382,6 +1425,7 @@ impl GitPanel {
                                             .child(
                                                 div()
                                                     .w(px(34.0))
+                                                    .flex_shrink_0()
                                                     .text_color(theme.muted_foreground)
                                                     .child(
                                                         line.new_line
@@ -1389,7 +1433,12 @@ impl GitPanel {
                                                             .unwrap_or_default(),
                                                     ),
                                             )
-                                            .child(div().child(format!("{prefix}{}", line.content)))
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .pr_4()
+                                                    .child(format!("{prefix}{}", line.content)),
+                                            )
                                     }))
                                     .into_any_element(),
                                 DiffViewMode::SideBySide => {
@@ -1398,15 +1447,18 @@ impl GitPanel {
                                         3,
                                     );
                                     v_flex()
+                                        .min_w_full()
                                         .children(aligned.into_iter().map(|row| {
                                             if let AlignedRowKind::Collapsed { hidden_lines } =
                                                 row.kind
                                             {
                                                 return div()
+                                                    .min_w_full()
                                                     .px_2()
                                                     .py(px(2.0))
                                                     .bg(theme.secondary)
                                                     .text_color(theme.muted_foreground)
+                                                    .whitespace_nowrap()
                                                     .child(format!(
                                                         "... {hidden_lines} unchanged lines collapsed ..."
                                                     ))
@@ -1428,12 +1480,17 @@ impl GitPanel {
                                             };
 
                                             h_flex()
-                                                .w_full()
+                                                .min_w_full()
                                                 .child(
                                                     h_flex()
-                                                        .flex_1()
-                                                        .overflow_hidden()
+                                                        .when(left_empty && !right_empty, |h| {
+                                                            h.w(px(left_min_w)).flex_shrink_0()
+                                                        })
+                                                        .when(!(left_empty && !right_empty), |h| {
+                                                            h.flex_1().min_w(px(left_min_w))
+                                                        })
                                                         .px_1()
+                                                        .pr_3()
                                                         .gap_1()
                                                         .bg(left_bg)
                                                         .border_r_1()
@@ -1441,6 +1498,7 @@ impl GitPanel {
                                                         .child(
                                                             div()
                                                                 .w(px(34.0))
+                                                                .flex_shrink_0()
                                                                 .text_color(theme.muted_foreground)
                                                                 .child(
                                                                     row.left_line_no
@@ -1451,6 +1509,7 @@ impl GitPanel {
                                                         .children(row.left_spans.into_iter().map(
                                                             |sp| {
                                                                 div()
+                                                                    .whitespace_nowrap()
                                                                     .when(sp.emphasized, |d| {
                                                                         d.bg(theme
                                                                             .danger
@@ -1462,14 +1521,20 @@ impl GitPanel {
                                                 )
                                                 .child(
                                                     h_flex()
-                                                        .flex_1()
-                                                        .overflow_hidden()
+                                                        .when(right_empty && !left_empty, |h| {
+                                                            h.w(px(right_min_w)).flex_shrink_0()
+                                                        })
+                                                        .when(!(right_empty && !left_empty), |h| {
+                                                            h.flex_1().min_w(px(right_min_w))
+                                                        })
                                                         .px_1()
+                                                        .pr_4()
                                                         .gap_1()
                                                         .bg(right_bg)
                                                         .child(
                                                             div()
                                                                 .w(px(34.0))
+                                                                .flex_shrink_0()
                                                                 .text_color(theme.muted_foreground)
                                                                 .child(
                                                                     row.right_line_no
@@ -1480,6 +1545,7 @@ impl GitPanel {
                                                         .children(row.right_spans.into_iter().map(
                                                             |sp| {
                                                                 div()
+                                                                    .whitespace_nowrap()
                                                                     .when(sp.emphasized, |d| {
                                                                         d.bg(theme
                                                                             .success
@@ -1494,8 +1560,8 @@ impl GitPanel {
                                         .into_any_element()
                                 }
                             })
-                    })),
-            )
+                    }))
+            })
             .into_any_element()
     }
 
@@ -1587,9 +1653,10 @@ impl GitPanel {
                     )
                     .child(
                         div()
-                            .id("git-changes-list")
                             .flex_1()
-                            .overflow_y_scroll()
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .id("git-changes-list")
                             .p_2()
                             .child(
                                 div()
@@ -1876,9 +1943,10 @@ impl GitPanel {
                     )
                     .child(
                         div()
-                            .id("git-branches-scroll")
                             .flex_1()
-                            .overflow_y_scroll()
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .id("git-branches-scroll")
                             .child(
                                 div()
                                     .text_xs()
@@ -2021,8 +2089,13 @@ impl GitPanel {
                             ),
                     )
                     .child(
-                        uniform_list(
-                            "git-graph-list",
+                        div()
+                            .relative()
+                            .flex_1()
+                            .size_full()
+                            .child(
+                                uniform_list(
+                                    "git-graph-list",
                             self.graph_rows.len(),
                             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                                 let theme = cx.theme();
@@ -2162,9 +2235,11 @@ impl GitPanel {
                                     })
                                     .collect()
                             }),
-                        )
-                        .flex_1()
-                        .size_full(),
+                                    )
+                                    .track_scroll(&self.graph_scroll_handle)
+                                    .size_full(),
+                            )
+                            .vertical_scrollbar(&self.graph_scroll_handle),
                     ),
             )
             .child(
@@ -2263,9 +2338,10 @@ impl GitPanel {
                                 )
                                 .child(
                                     div()
-                                        .id("commit-cf-scroll")
                                         .flex_1()
-                                        .overflow_y_scroll()
+                                        .size_full()
+                                        .overflow_y_scrollbar()
+                                        .id("commit-cf-scroll")
                                         .children(det.changed_files.into_iter().enumerate().map(
                                             |(ci, cf)| {
                                                 let oid_diff = det.commit.oid.clone();
@@ -2485,9 +2561,10 @@ impl GitPanel {
                     )
                     .child(
                         div()
-                            .id("commit-diff-body-scroll")
                             .flex_1()
-                            .overflow_y_scroll()
+                            .size_full()
+                            .overflow_scrollbar()
+                            .id("commit-diff-body-scroll")
                             .child(diff_body),
                     ),
             )
@@ -2574,9 +2651,10 @@ impl GitPanel {
                     )
                     .child(
                         div()
-                            .id("rev-files-scroll")
                             .flex_1()
-                            .overflow_y_scroll()
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .id("rev-files-scroll")
                             .children(self.review_files.iter().enumerate().map(|(ix, rf)| {
                                 let p_toggle = rf.path.clone();
                                 let p_open = rf.path.clone();
@@ -2756,9 +2834,10 @@ impl GitPanel {
                     .into_any_element()
             } else {
                 div()
-                    .id("cf-scroll")
                     .flex_1()
-                    .overflow_y_scroll()
+                    .size_full()
+                    .overflow_scrollbar()
+                    .id("cf-scroll")
                     .font_family(mono_font)
                     .text_xs()
                     .child(
@@ -2983,9 +3062,10 @@ impl GitPanel {
             )
             .child(
                 div()
-                    .id("rb-list")
                     .flex_1()
-                    .overflow_y_scroll()
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .id("rb-list")
                     .children(self.rebase_plan.iter().enumerate().map(|(ix, item)| {
                         let len = self.rebase_plan.len();
                         h_flex()
@@ -3057,9 +3137,10 @@ impl GitPanel {
     fn render_tools_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         div()
-            .id("git-tools-scroll")
             .flex_1()
-            .overflow_y_scroll()
+            .size_full()
+            .overflow_y_scrollbar()
+            .id("git-tools-scroll")
             .p_2()
             .child(
                 v_flex()
