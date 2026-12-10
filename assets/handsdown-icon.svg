@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- Obsidian squircle tile background -->
+    <linearGradient id="hd-bg" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#131823"/>
+      <stop offset="100%" stop-color="#1B2231"/>
+    </linearGradient>
+
+    <!-- Subtle slate rim highlight -->
+    <linearGradient id="hd-rim" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4A556E" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#313B50" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#3E4961" stop-opacity="0.85"/>
+    </linearGradient>
+
+    <!-- Soft centered ambient glow behind the geometric emblem -->
+    <radialGradient id="hd-glow" cx="256" cy="256" r="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4A90F8" stop-opacity="0.11"/>
+      <stop offset="65%" stop-color="#6F63F6" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#131823" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Shared seamless sky-cyan to indigo diagonal gradient across all monogram pieces -->
+    <linearGradient id="hd-mark" x1="104" y1="104" x2="408" y2="408" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38D4FF"/>
+      <stop offset="48%" stop-color="#4D8FF8"/>
+      <stop offset="100%" stop-color="#7662F8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Centered rounded-square (squircle) app icon tile -->
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#hd-bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#hd-glow)"/>
+  <rect x="17.5" y="17.5" width="477" height="477" rx="106.5" stroke="url(#hd-rim)" stroke-width="3"/>
+
+  <!--
+    Symmetrical geometric "H + Abstract HandsDown" emblem:
+    Parallel vertical finger bars (40px wide, 18px gap) joined by a 3:4 downward
+    chevron bridge with uniform 18px perpendicular diagonal negative-space cuts.
+  -->
+
+  <!-- Continuous outer pillars + downward central chevron -->
+  <path
+    d="M104 104 H144 V202 L256 286 L368 202 V104 H408 V220 L256 334 L104 220 Z"
+    fill="url(#hd-mark)"
+  />
+
+  <!-- Upper inner finger bars (beveled parallel to chevron) -->
+  <path d="M162 104 H202 V223 L162 193 Z" fill="url(#hd-mark)"/>
+  <path d="M310 104 H350 V193 L310 223 Z" fill="url(#hd-mark)"/>
+
+  <!-- Lower left finger bars (separated by uniform 18px perpendicular diagonal cut) -->
+  <path d="M104 242.5 L144 272.5 V408 H104 Z" fill="url(#hd-mark)"/>
+  <path d="M162 286 L202 316 V408 H162 Z" fill="url(#hd-mark)"/>
+
+  <!-- Lower right finger bars (mirror-symmetric across x=256) -->
+  <path d="M310 316 L350 286 V408 H310 Z" fill="url(#hd-mark)"/>
+  <path d="M368 272.5 L408 242.5 V408 H368 Z" fill="url(#hd-mark)"/>
+</svg>

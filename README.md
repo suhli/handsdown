@@ -1,6 +1,14 @@
-# HandsDown
+<p align="center">
+  <img src="assets/handsdown-icon.svg" width="96" height="96" alt="HandsDown Icon" />
+</p>
 
-HandsDown is a lightweight, high-performance, native cross-platform developer workbench built with **Rust + GPUI** (`gpui-kit`), designed as a companion to local coding agents for code reading & editing, code review, Git workflows, and terminal operations.
+<h1 align="center">HandsDown</h1>
+
+<p align="center">
+  Lightweight, high-performance, native cross-platform developer workbench built with <strong>Rust + GPUI</strong> (<code>gpui-kit</code>).
+</p>
+
+HandsDown is designed as a fast, zero-global-index companion to local coding agents for code reading & editing, code review, Git workflows, and terminal operations.
 
 ## Design Principles
 

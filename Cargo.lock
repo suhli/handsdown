@@ -3142,6 +3142,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "chrono",
+ "embed-resource",
  "gpui-kit",
  "hd-core",
  "hd-fs",
