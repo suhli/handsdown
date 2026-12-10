@@ -1009,10 +1009,14 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &SwitchWorkspace, window, cx| {
                 this.open_overlay(ActiveOverlay::WorkspaceSwitcher, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &GlobalSearch, _, cx| {
-                this.active_sidebar = LeftSidebarTab::Search;
-                this.left_sidebar_open = true;
-                cx.notify();
+            .on_action(cx.listener(|this, _: &GlobalSearch, window, cx| {
+                if this.terminal_open && this.terminal.read(cx).is_focused(window) {
+                    this.terminal.update(cx, |t, cx| t.open_search(window, cx));
+                } else {
+                    this.active_sidebar = LeftSidebarTab::Search;
+                    this.left_sidebar_open = true;
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusExplorer, _, cx| {
                 this.active_sidebar = LeftSidebarTab::Workspace;

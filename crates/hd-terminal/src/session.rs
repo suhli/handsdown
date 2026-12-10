@@ -60,6 +60,68 @@ pub struct RenderCell {
     pub hyperlink_uri: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermSelectionKind {
+    Simple,
+    Semantic,
+    Lines,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermMouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermMouseAction {
+    Press,
+    Release,
+    Drag,
+    Move,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TermModifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TerminalModes {
+    pub app_cursor: bool,
+    pub alt_screen: bool,
+    pub alt_scroll: bool,
+    pub bracketed_paste: bool,
+    pub mouse_reporting: bool,
+    pub mouse_drag: bool,
+    pub mouse_motion: bool,
+    pub sgr_mouse: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetectedLinkTarget {
+    Url(String),
+    FilePath {
+        path: String,
+        line: Option<usize>,
+        col: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedTerminalLink {
+    pub start_col: usize,
+    pub end_col: usize,
+    pub target: DetectedLinkTarget,
+    pub display: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct TerminalFrame {
     pub cols: usize,
@@ -72,7 +134,9 @@ pub struct TerminalFrame {
     pub display_offset: usize,
     pub history_size: usize,
     pub alt_screen: bool,
+    pub app_cursor: bool,
     pub bracketed_paste: bool,
+    pub mouse_reporting: bool,
     pub title: String,
     pub current_cwd: Option<String>,
     pub exited: bool,
@@ -82,6 +146,7 @@ pub struct TerminalFrame {
 pub struct TerminalSearchHit {
     pub history_line: i32,
     pub col_start: usize,
+    pub col_end: usize,
     pub line_text: String,
 }
 
@@ -396,15 +461,172 @@ impl TerminalSession {
         self.events.dirty_gen.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn scroll_to_top(&self) {
+        let mut term = self.term.lock();
+        term.scroll_display(Scroll::Top);
+        self.events.dirty_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn scroll_page_up(&self) {
+        let mut term = self.term.lock();
+        term.scroll_display(Scroll::PageUp);
+        self.events.dirty_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn scroll_page_down(&self) {
+        let mut term = self.term.lock();
+        term.scroll_display(Scroll::PageDown);
+        self.events.dirty_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Sets the scrollback display offset directly (`0` = bottom/live, `history_size` = top).
+    pub fn scroll_to_offset(&self, target_offset: usize) {
+        let mut term = self.term.lock();
+        let history = term.grid().history_size();
+        let clamped = target_offset.min(history);
+        let cur = term.grid().display_offset();
+        let delta = clamped as i32 - cur as i32;
+        if delta != 0 {
+            term.scroll_display(Scroll::Delta(delta));
+            self.events.dirty_gen.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Scrolls the viewport so `history_line` (where negative = scrollback, `0..rows` = live screen)
+    /// appears near the vertical center of the terminal pane.
+    pub fn scroll_to_history_line(&self, history_line: i32) {
+        let mut term = self.term.lock();
+        let rows = term.grid().screen_lines() as i32;
+        let history = term.grid().history_size() as i32;
+        let target_offset = ((rows / 2) - history_line).clamp(0, history) as usize;
+        let cur = term.grid().display_offset();
+        let delta = target_offset as i32 - cur as i32;
+        if delta != 0 {
+            term.scroll_display(Scroll::Delta(delta));
+            self.events.dirty_gen.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn mode_flags(&self) -> TerminalModes {
+        let mode = *self.term.lock().mode();
+        TerminalModes {
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
+            alt_screen: mode.contains(TermMode::ALT_SCREEN),
+            alt_scroll: mode.contains(TermMode::ALTERNATE_SCROLL),
+            bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+            mouse_reporting: mode.intersects(TermMode::MOUSE_MODE),
+            mouse_drag: mode.contains(TermMode::MOUSE_DRAG),
+            mouse_motion: mode.contains(TermMode::MOUSE_MOTION),
+            sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
+        }
+    }
+
+    /// Forwards a mouse event to the running TUI when mouse reporting is active.
+    /// Returns `Ok(true)` if the event was consumed by mouse reporting, `Ok(false)` otherwise.
+    pub fn send_mouse_event(
+        &self,
+        button: TermMouseButton,
+        action: TermMouseAction,
+        row: usize,
+        col: usize,
+        mods: TermModifiers,
+    ) -> Result<bool> {
+        let flags = self.mode_flags();
+        if !flags.mouse_reporting {
+            return Ok(false);
+        }
+        match action {
+            TermMouseAction::Move if !flags.mouse_motion => return Ok(false),
+            TermMouseAction::Drag if !(flags.mouse_drag || flags.mouse_motion) => return Ok(false),
+            _ => {}
+        }
+
+        let mut cb: u8 = match button {
+            TermMouseButton::Left => 0,
+            TermMouseButton::Middle => 1,
+            TermMouseButton::Right => 2,
+            TermMouseButton::WheelUp => 64,
+            TermMouseButton::WheelDown => 65,
+            TermMouseButton::None => 3,
+        };
+        if matches!(action, TermMouseAction::Drag | TermMouseAction::Move) {
+            cb |= 32;
+        }
+        if mods.shift {
+            cb |= 4;
+        }
+        if mods.alt {
+            cb |= 8;
+        }
+        if mods.ctrl {
+            cb |= 16;
+        }
+
+        let col1 = col + 1;
+        let row1 = row + 1;
+
+        if flags.sgr_mouse {
+            let suffix = if action == TermMouseAction::Release {
+                'm'
+            } else {
+                'M'
+            };
+            let seq = format!("\x1b[<{cb};{col1};{row1}{suffix}");
+            self.write_input(seq.as_bytes())?;
+            Ok(true)
+        } else {
+            // Standard X10/normal encoding (coordinates capped at 223)
+            let code = if action == TermMouseAction::Release {
+                3 | (cb & (4 | 8 | 16))
+            } else {
+                cb
+            };
+            let cx = (col1.min(223) as u8).saturating_add(32);
+            let cy = (row1.min(223) as u8).saturating_add(32);
+            self.write_input(&[0x1b, b'[', b'M', code.saturating_add(32), cx, cy])?;
+            Ok(true)
+        }
+    }
+
     pub fn start_selection(&self, row: usize, col: usize) {
+        self.start_selection_mode(row, col, TermSelectionKind::Simple);
+    }
+
+    pub fn start_selection_mode(&self, row: usize, col: usize, kind: TermSelectionKind) {
         let mut term = self.term.lock();
         let display_offset = term.grid().display_offset();
         let pt = alacritty_terminal::term::viewport_to_point(
             display_offset,
             Point::new(row, Column(col)),
         );
-        term.selection = Some(Selection::new(SelectionType::Simple, pt, Side::Left));
+        let sel_type = match kind {
+            TermSelectionKind::Simple => SelectionType::Simple,
+            TermSelectionKind::Semantic => SelectionType::Semantic,
+            TermSelectionKind::Lines => SelectionType::Lines,
+        };
+        term.selection = Some(Selection::new(sel_type, pt, Side::Left));
         self.events.dirty_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn select_all(&self) {
+        let mut term = self.term.lock();
+        let grid = term.grid();
+        let cols = grid.columns();
+        let rows = grid.screen_lines();
+        let history = grid.history_size() as i32;
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let start = Point::new(Line(-history), Column(0));
+        let end = Point::new(Line(rows as i32 - 1), Column(cols - 1));
+        let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+        sel.update(end, Side::Right);
+        term.selection = Some(sel);
+        self.events.dirty_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn clear_saved_history(&self, snapshot_dir: &Path) {
+        let _ = delete_snapshot(snapshot_dir, &self.id);
     }
 
     pub fn update_selection(&self, row: usize, col: usize) {
@@ -622,24 +844,51 @@ impl TerminalSession {
             }
             let line = &grid[Line(row_idx)];
             let mut text = String::with_capacity(cols);
+            // Map each char index in `text` back to its grid column (handles wide CJK/Emoji cells!)
+            let mut char_to_col: Vec<usize> = Vec::with_capacity(cols);
             for col in 0..cols {
                 let cell = &line[Column(col)];
-                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    && !cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
                     text.push(cell.c);
+                    char_to_col.push(col);
                 }
             }
             let trimmed = text.trim_end();
-            let found = if case_sensitive {
-                trimmed.find(&needle)
+            if trimmed.is_empty() {
+                continue;
+            }
+            let haystack = if case_sensitive {
+                trimmed.to_string()
             } else {
-                trimmed.to_lowercase().find(&needle)
+                trimmed.to_lowercase()
             };
-            if let Some(pos) = found {
+            let needle_chars = needle.chars().count();
+            let mut search_from = 0usize;
+            while search_from < haystack.len() && hits.len() < limit {
+                let Some(rel_pos) = haystack[search_from..].find(&needle) else {
+                    break;
+                };
+                let match_byte = search_from + rel_pos;
+                let char_idx = haystack[..match_byte].chars().count();
+                let end_char_idx = (char_idx + needle_chars).saturating_sub(1);
+                let col_start = char_to_col.get(char_idx).copied().unwrap_or(char_idx);
+                let mut col_end = char_to_col
+                    .get(end_char_idx)
+                    .copied()
+                    .map(|c| c + 1)
+                    .unwrap_or(col_start + needle_chars);
+                if col_end <= col_start {
+                    col_end = col_start + 1;
+                }
                 hits.push(TerminalSearchHit {
                     history_line: row_idx,
-                    col_start: pos,
+                    col_start,
+                    col_end,
                     line_text: trimmed.to_string(),
                 });
+                search_from = match_byte + needle.len().max(1);
             }
         }
         hits
@@ -711,7 +960,9 @@ impl TerminalSession {
             display_offset,
             history_size,
             alt_screen: mode.contains(TermMode::ALT_SCREEN),
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
             bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+            mouse_reporting: mode.intersects(TermMode::MOUSE_MODE),
             title: self.title(),
             current_cwd: self.current_cwd(),
             exited: self.is_exited(),
@@ -871,6 +1122,332 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Encodes keyboard input into VT/xterm escape sequences for Vim, htop, tmux, and TUI CLIs.
+/// Handles DECCKM (`app_cursor`), F1–F12, modified arrows/Home/End/PgUp/PgDn/Ins/Del,
+/// Ctrl+Backspace, Ctrl+A..Z, Ctrl+Space, and Alt+<key>.
+pub fn encode_terminal_key(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    app_cursor: bool,
+) -> Option<Vec<u8>> {
+    let mod_code: u8 = 1 + if shift { 1 } else { 0 } + if alt { 2 } else { 0 } + if ctrl { 4 } else { 0 };
+    let has_mod = mod_code > 1;
+
+    match key {
+        "enter" => {
+            if alt {
+                Some(b"\x1b\r".to_vec())
+            } else {
+                Some(b"\r".to_vec())
+            }
+        }
+        "backspace" => {
+            if ctrl {
+                Some(vec![0x08])
+            } else if alt {
+                Some(vec![0x1b, 0x7f])
+            } else {
+                Some(vec![0x7f])
+            }
+        }
+        "tab" => Some(if shift { b"\x1b[Z".to_vec() } else { b"\t".to_vec() }),
+        "escape" => Some(vec![0x1b]),
+        "space" if ctrl => Some(vec![0x00]),
+        "up" | "down" | "right" | "left" => {
+            let letter = match key {
+                "up" => 'A',
+                "down" => 'B',
+                "right" => 'C',
+                _ => 'D',
+            };
+            if has_mod {
+                Some(format!("\x1b[1;{mod_code}{letter}").into_bytes())
+            } else if app_cursor {
+                Some(format!("\x1bO{letter}").into_bytes())
+            } else {
+                Some(format!("\x1b[{letter}").into_bytes())
+            }
+        }
+        "home" | "end" => {
+            let letter = if key == "home" { 'H' } else { 'F' };
+            if has_mod {
+                Some(format!("\x1b[1;{mod_code}{letter}").into_bytes())
+            } else if app_cursor {
+                Some(format!("\x1bO{letter}").into_bytes())
+            } else {
+                Some(format!("\x1b[{letter}").into_bytes())
+            }
+        }
+        "insert" | "delete" | "pageup" | "pagedown" => {
+            let code = match key {
+                "insert" => 2,
+                "delete" => 3,
+                "pageup" => 5,
+                _ => 6,
+            };
+            if has_mod {
+                Some(format!("\x1b[{code};{mod_code}~").into_bytes())
+            } else {
+                Some(format!("\x1b[{code}~").into_bytes())
+            }
+        }
+        "f1" | "f2" | "f3" | "f4" => {
+            let letter = match key {
+                "f1" => 'P',
+                "f2" => 'Q',
+                "f3" => 'R',
+                _ => 'S',
+            };
+            if has_mod {
+                Some(format!("\x1b[1;{mod_code}{letter}").into_bytes())
+            } else {
+                Some(format!("\x1bO{letter}").into_bytes())
+            }
+        }
+        "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
+            let code = match key {
+                "f5" => 15,
+                "f6" => 17,
+                "f7" => 18,
+                "f8" => 19,
+                "f9" => 20,
+                "f10" => 21,
+                "f11" => 23,
+                _ => 24,
+            };
+            if has_mod {
+                Some(format!("\x1b[{code};{mod_code}~").into_bytes())
+            } else {
+                Some(format!("\x1b[{code}~").into_bytes())
+            }
+        }
+        k if ctrl && k.len() == 1 => {
+            let b = k.as_bytes()[0].to_ascii_lowercase();
+            let ctrl_byte = match b {
+                b'a'..=b'z' => Some(b - b'a' + 1),
+                b'@' | b'2' => Some(0x00),
+                b'[' | b'3' => Some(0x1b),
+                b'\\' | b'4' => Some(0x1c),
+                b']' | b'5' => Some(0x1d),
+                b'^' | b'6' => Some(0x1e),
+                b'_' | b'7' | b'/' => Some(0x1f),
+                _ => None,
+            }?;
+            if alt {
+                Some(vec![0x1b, ctrl_byte])
+            } else {
+                Some(vec![ctrl_byte])
+            }
+        }
+        _ if alt => key_char.map(|s| {
+            let mut v = Vec::with_capacity(s.len() + 1);
+            v.push(0x1b);
+            v.extend_from_slice(s.as_bytes());
+            v
+        }),
+        _ => None,
+    }
+}
+
+/// Detects either an explicit OSC 8 hyperlink, an HTTP(S) URL, or a compiler/stacktrace
+/// file path (`path/to/file.rs:42:10` / `C:\path\file.rs:12`) under `hover_col` in a row.
+pub fn detect_link_in_row(cells: &[RenderCell], hover_col: usize) -> Option<DetectedTerminalLink> {
+    if cells.is_empty() || hover_col >= cells.len() {
+        return None;
+    }
+
+    // 1. Explicit OSC 8 hyperlink
+    if let Some(ref uri) = cells[hover_col].hyperlink_uri {
+        let mut start = hover_col;
+        while start > 0 && cells[start - 1].hyperlink_uri.as_deref() == Some(uri.as_str()) {
+            start -= 1;
+        }
+        let mut end = hover_col;
+        while end + 1 < cells.len()
+            && cells[end + 1].hyperlink_uri.as_deref() == Some(uri.as_str())
+        {
+            end += 1;
+        }
+        return Some(DetectedTerminalLink {
+            start_col: start,
+            end_col: end,
+            display: uri.clone(),
+            target: DetectedLinkTarget::Url(uri.clone()),
+        });
+    }
+
+    // 2. Build row text with exact char -> grid col mapping
+    let mut text = String::with_capacity(cells.len());
+    let mut char_to_col: Vec<usize> = Vec::with_capacity(cells.len());
+    let mut hover_char_idx: Option<usize> = None;
+    for cell in cells {
+        if cell.wide_spacer {
+            continue;
+        }
+        if cell.col == hover_col || (cell.wide && cell.col + 1 == hover_col) {
+            hover_char_idx = Some(char_to_col.len());
+        }
+        text.push(cell.c);
+        char_to_col.push(cell.col);
+    }
+    let h_idx = hover_char_idx?;
+    let chars: Vec<char> = text.chars().collect();
+    if h_idx >= chars.len() || chars[h_idx].is_whitespace() {
+        return None;
+    }
+
+    // Expand to whitespace/delimiter-bounded token around hover
+    let is_token_char = |c: char| {
+        !c.is_whitespace() && !matches!(c, '"' | '\'' | '`' | '<' | '>' | '[' | ']' | '{' | '}')
+    };
+    if !is_token_char(chars[h_idx]) {
+        return None;
+    }
+    let mut tok_start = h_idx;
+    while tok_start > 0 && is_token_char(chars[tok_start - 1]) {
+        tok_start -= 1;
+    }
+    let mut tok_end = h_idx;
+    while tok_end + 1 < chars.len() && is_token_char(chars[tok_end + 1]) {
+        tok_end += 1;
+    }
+
+    // Trim surrounding unmatched punctuation like `(https://foo.com),` or `src/a.rs:10,`
+    while tok_start < tok_end && matches!(chars[tok_start], '(' | ',' | ';') {
+        tok_start += 1;
+    }
+    while tok_end > tok_start
+        && matches!(chars[tok_end], ',' | ';' | '.' | ')' | '!' | '?')
+    {
+        if chars[tok_end] == ')' {
+            // Keep balanced parens in URLs or `file.rs(12,3)`
+            let slice: String = chars[tok_start..=tok_end].iter().collect();
+            if slice.contains('(') {
+                break;
+            }
+        }
+        tok_end -= 1;
+    }
+    if h_idx < tok_start || h_idx > tok_end {
+        return None;
+    }
+
+    let token: String = chars[tok_start..=tok_end].iter().collect();
+    let start_col = char_to_col[tok_start];
+    let end_col = char_to_col[tok_end];
+
+    // 2a. HTTP/HTTPS URL
+    if token.starts_with("https://") || token.starts_with("http://") {
+        if token.len() > 10 {
+            return Some(DetectedTerminalLink {
+                start_col,
+                end_col,
+                display: token.clone(),
+                target: DetectedLinkTarget::Url(token),
+            });
+        }
+    }
+
+    // 2b. File path with optional `:line[:col]` or `(line[,col])`
+    if let Some((path, line, col)) = parse_terminal_file_ref(&token) {
+        let display = match (line, col) {
+            (Some(l), Some(c)) => format!("{path}:{l}:{c}"),
+            (Some(l), None) => format!("{path}:{l}"),
+            _ => path.clone(),
+        };
+        return Some(DetectedTerminalLink {
+            start_col,
+            end_col,
+            display,
+            target: DetectedLinkTarget::FilePath { path, line, col },
+        });
+    }
+
+    None
+}
+
+fn parse_terminal_file_ref(token: &str) -> Option<(String, Option<usize>, Option<usize>)> {
+    let trimmed = token.trim_end_matches(':');
+    if trimmed.len() < 3 {
+        return None;
+    }
+
+    // Handle MSVC-style `path\file.rs(42,10)` or `path\file.rs(42)`
+    if let Some(open_p) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') && open_p > 1 {
+            let inside = &trimmed[open_p + 1..trimmed.len() - 1];
+            let mut parts = inside.split(',');
+            if let Some(ln) = parts.next().and_then(|s| s.trim().parse::<usize>().ok()) {
+                let col = parts.next().and_then(|s| s.trim().parse::<usize>().ok());
+                let path = &trimmed[..open_p];
+                if looks_like_file_path(path) {
+                    return Some((path.to_string(), Some(ln), col));
+                }
+            }
+        }
+    }
+
+    // Handle `path/file.rs:42:10` or `path/file.rs:42` (preserving Windows drive `C:\...`)
+    let drive_prefix_len = if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        2
+    } else {
+        0
+    };
+    let rest = &trimmed[drive_prefix_len..];
+    let mut parts: Vec<&str> = rest.split(':').collect();
+    let mut line: Option<usize> = None;
+    let mut col: Option<usize> = None;
+
+    if parts.len() >= 3 {
+        if let (Ok(l), Ok(c)) = (
+            parts[parts.len() - 2].parse::<usize>(),
+            parts[parts.len() - 1].parse::<usize>(),
+        ) {
+            parts.truncate(parts.len() - 2);
+            line = Some(l);
+            col = Some(c);
+        }
+    }
+    if line.is_none() && parts.len() >= 2 {
+        if let Ok(l) = parts[parts.len() - 1].parse::<usize>() {
+            parts.truncate(parts.len() - 1);
+            line = Some(l);
+        }
+    }
+
+    let path = format!("{}{}", &trimmed[..drive_prefix_len], parts.join(":"));
+    if looks_like_file_path(&path) && (line.is_some() || path.contains('/') || path.contains('\\')) {
+        Some((path, line, col))
+    } else {
+        None
+    }
+}
+
+fn looks_like_file_path(path: &str) -> bool {
+    if path.is_empty() || path.contains("://") {
+        return false;
+    }
+    let file_part = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if file_part.is_empty() || file_part == "." || file_part == ".." {
+        return false;
+    }
+    // Must contain a path separator or a plausible file extension (e.g. Cargo.toml, main.rs)
+    if let Some((stem, ext)) = file_part.rsplit_once('.') {
+        !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 10
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,5 +1551,139 @@ mod tests {
         assert_eq!(frame.cols, 100);
         assert_eq!(frame.rows, 30);
         let _ = session.write_input(b"exit\r\n");
+    }
+
+    #[test]
+    fn encodes_full_tui_keys_and_decckm() {
+        // Normal cursor vs DECCKM application cursor
+        assert_eq!(
+            encode_terminal_key("up", None, false, false, false, false).as_deref(),
+            Some(b"\x1b[A".as_slice())
+        );
+        assert_eq!(
+            encode_terminal_key("up", None, false, false, false, true).as_deref(),
+            Some(b"\x1bOA".as_slice())
+        );
+        // Modified arrows use CSI 1;<mod><letter>
+        assert_eq!(
+            encode_terminal_key("right", None, true, false, false, false).as_deref(),
+            Some(b"\x1b[1;5C".as_slice())
+        );
+        assert_eq!(
+            encode_terminal_key("left", None, true, true, false, true).as_deref(),
+            Some(b"\x1b[1;6D".as_slice())
+        );
+        // F1-F4 and F5-F12
+        assert_eq!(
+            encode_terminal_key("f1", None, false, false, false, false).as_deref(),
+            Some(b"\x1bOP".as_slice())
+        );
+        assert_eq!(
+            encode_terminal_key("f5", None, false, false, false, false).as_deref(),
+            Some(b"\x1b[15~".as_slice())
+        );
+        assert_eq!(
+            encode_terminal_key("f12", None, false, true, false, false).as_deref(),
+            Some(b"\x1b[24;2~".as_slice())
+        );
+        // Ctrl+Backspace, Ctrl+Space, Shift+Tab, Alt+x
+        assert_eq!(
+            encode_terminal_key("backspace", None, true, false, false, false).as_deref(),
+            Some([0x08].as_slice())
+        );
+        assert_eq!(
+            encode_terminal_key("space", None, true, false, false, false).as_deref(),
+            Some([0x00].as_slice())
+        );
+        assert_eq!(
+            encode_terminal_key("tab", None, false, true, false, false).as_deref(),
+            Some(b"\x1b[Z".as_slice())
+        );
+        assert_eq!(
+            encode_terminal_key("x", Some("x"), false, false, true, false).as_deref(),
+            Some(b"\x1bx".as_slice())
+        );
+    }
+
+    #[test]
+    fn detects_osc8_urls_and_file_line_links() {
+        let session = TerminalSession::new_headless(test_profile(), 120, 10, 100);
+        session.feed_bytes(
+            b"See https://example.com/docs/intro. and crates/hd-app/src/main.rs:42:10\r\n",
+        );
+        session.feed_bytes(b"MSVC C:\\proj\\app.rs(18,4) failed\r\n");
+        session.feed_bytes(b"\x1b]8;;https://github.com/suhli/handsdown\x07HandsDown\x1b]8;;\x07\r\n");
+
+        let frame = session.render_frame();
+
+        // Row 0: URL (trailing period stripped)
+        let url_link = detect_link_in_row(&frame.lines[0], 10).expect("should detect URL");
+        assert_eq!(
+            url_link.target,
+            DetectedLinkTarget::Url("https://example.com/docs/intro".into())
+        );
+
+        // Row 0: Rust file:line:col
+        let rs_col = frame.lines[0]
+            .iter()
+            .position(|c| c.c == 'c' && frame.lines[0][c.col + 1].c == 'r')
+            .unwrap();
+        let file_link = detect_link_in_row(&frame.lines[0], rs_col + 5).expect("should detect file");
+        assert_eq!(
+            file_link.target,
+            DetectedLinkTarget::FilePath {
+                path: "crates/hd-app/src/main.rs".into(),
+                line: Some(42),
+                col: Some(10),
+            }
+        );
+
+        // Row 1: MSVC path(line,col)
+        let msvc_link = detect_link_in_row(&frame.lines[1], 8).expect("should detect MSVC path");
+        assert_eq!(
+            msvc_link.target,
+            DetectedLinkTarget::FilePath {
+                path: "C:\\proj\\app.rs".into(),
+                line: Some(18),
+                col: Some(4),
+            }
+        );
+
+        // Row 2: OSC 8 explicit hyperlink
+        let osc8_link = detect_link_in_row(&frame.lines[2], 2).expect("should detect OSC 8 link");
+        assert_eq!(
+            osc8_link.target,
+            DetectedLinkTarget::Url("https://github.com/suhli/handsdown".into())
+        );
+        assert_eq!(osc8_link.start_col, 0);
+        assert_eq!(osc8_link.end_col, 8);
+    }
+
+    #[test]
+    fn tracks_tui_modes_and_multi_match_search_scroll() {
+        let session = TerminalSession::new_headless(test_profile(), 80, 5, 500);
+        // Enable DECCKM + SGR 1006 mouse tracking
+        session.feed_bytes(b"\x1b[?1h\x1b[?1000h\x1b[?1006h");
+        let modes = session.mode_flags();
+        assert!(modes.app_cursor);
+        assert!(modes.mouse_reporting);
+        assert!(modes.sgr_mouse);
+
+        // Emit lines into scrollback with multiple occurrences on one line
+        session.feed_bytes(b"foo bar foo baz\r\n");
+        for i in 0..20 {
+            session.feed_bytes(format!("filler line {i}\r\n").as_bytes());
+        }
+        let hits = session.search_history("foo", false, 50);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].col_start, 0);
+        assert_eq!(hits[0].col_end, 3);
+        assert_eq!(hits[1].col_start, 8);
+        assert_eq!(hits[1].col_end, 11);
+
+        // Scroll directly to the history line and verify viewport display_offset updates
+        session.scroll_to_history_line(hits[0].history_line);
+        let frame = session.render_frame();
+        assert!(frame.display_offset > 0);
     }
 }

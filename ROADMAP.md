@@ -17,7 +17,10 @@
 - [x] Quick Commands & Settings Panel (Theme, Editor, Terminal, Git, Keybindings search/conflict detection/reset, Performance Diagnostics)
 
 ## Phase 2: Terminal & WSL Backend — Completed
-- [x] Native GPU Canvas Terminal renderer (`window.paint_quad` + single `shape_line` per row, ANSI 16 / 256 / TrueColor, bold/italic/underline/strikeout/inverse, Block/Beam/Underline cursor, mouse wheel scrollback, exact cell-coordinate mouse text selection, Unicode/CJK)
+- [x] Native GPU Canvas Terminal renderer (`window.paint_quad` + grid-aligned text painting with auto-discovered Nerd Font/Powerline/Emoji/CJK font fallbacks, ANSI 16 / 256 / TrueColor, bold/italic/underline/strikeout/inverse, Block/Beam/Underline cursor, draggable right-edge scrollbar & `↓ Bottom` pill, double-click word / triple-click line selection, right-click floating context menu)
+- [x] Full TUI keyboard & SGR 1006 / X10 mouse reporting (`F1–F12`, `DECCKM` Application Cursor Keys, modified arrow/nav keys, `Shift+PgUp/PgDn/Home/End` scrollback, mouse click/drag/wheel forwarding for `vim`/`htop`/`tmux`, `Shift` bypass for local selection, and alternate-screen mouse wheel scrolling)
+- [x] Hyperlinks (`Ctrl+Click` OSC 8 hyperlinks, auto-detected `http(s)://` URLs, and compiler/stacktrace `file:line[:col]` / `file(line,col)` paths opening directly in the Editor)
+- [x] Live Scrollback Search with canvas match highlighting, active-match orange highlight, `Aa` case toggle, `▲/▼` navigation, and auto-scroll to match
 - [x] Dynamic pixel-to-cell auto-reflow on window/dock/split resize (updates both PTY and `alacritty_terminal::Term`)
 - [x] Native OS file drag-and-drop (`ExternalPaths`) & Explorer-to-Terminal path insertion with `wslpath`, custom automount, cross-distro mismatch error notice, and shell quoting (never auto-executes)
 - [x] Native CJK IME support (`EntityInputHandler` + `ElementInputHandler` + underlined preedit overlay at cursor + exact cursor candidate bounds)
