@@ -66,8 +66,24 @@ enum ContextTarget {
 struct ContextMenuState {
     position: Point<Pixels>,
     target: ContextTarget,
-    git_submenu_open: bool,
-    diff_submenu_open: bool,
+    /// Open submenu IDs from root outward (e.g. `["git"]` or `["git", "diff"]`).
+    open_path: Vec<&'static str>,
+}
+
+enum CtxMenuEntry {
+    Header(String),
+    Separator,
+    Action {
+        id: &'static str,
+        label: String,
+        danger: bool,
+        on_click: Box<dyn Fn(&mut ExplorerPanel, &mut Window, &mut Context<ExplorerPanel>)>,
+    },
+    Submenu {
+        id: &'static str,
+        label: String,
+        items: Vec<CtxMenuEntry>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -775,8 +791,7 @@ impl ExplorerPanel {
                                             group_id: gid,
                                             name: gname.clone(),
                                         },
-                                        git_submenu_open: false,
-                                        diff_submenu_open: false,
+                                        open_path: Vec::new(),
                                     });
                                     cx.notify();
                                 }),
@@ -858,8 +873,7 @@ impl ExplorerPanel {
                                                 name: ws_name_ctx.clone(),
                                                 env: ws_env_ctx.clone(),
                                             },
-                                            git_submenu_open: false,
-                                        diff_submenu_open: false,
+                                            open_path: Vec::new(),
                                         });
                                         cx.notify();
                                     }),
@@ -966,8 +980,7 @@ impl ExplorerPanel {
                                                     path: root_ctx.clone(),
                                                     env: env_ctx.clone(),
                                                 },
-                                                git_submenu_open: false,
-                                        diff_submenu_open: false,
+                                                open_path: Vec::new(),
                                             });
                                             cx.notify();
                                         }),
@@ -1095,8 +1108,7 @@ impl ExplorerPanel {
                                             this.context_menu = Some(ContextMenuState {
                                                 position: ev.position,
                                                 target,
-                                                git_submenu_open: false,
-                                        diff_submenu_open: false,
+                                                open_path: Vec::new(),
                                             });
                                             cx.notify();
                                         }),
@@ -1146,14 +1158,310 @@ impl ExplorerPanel {
             .into_any_element()
     }
 
-    fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.context_menu.clone()?;
+    fn render_menu_panel(
+        &self,
+        menu_id: &'static str,
+        entries: Vec<CtxMenuEntry>,
+        depth: usize,
+        open_path: &[&'static str],
+        panel_x: f32,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const MENU_W: f32 = 224.0;
+        const EDGE_MARGIN: f32 = 8.0;
+
         let bg_col = cx.theme().background;
         let border_col = cx.theme().border;
         let fg_col = cx.theme().foreground;
         let muted_col = cx.theme().muted_foreground;
         let danger_col = cx.theme().danger;
         let list_active = cx.theme().list_active;
+
+        let mut rendered: Vec<AnyElement> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry {
+                CtxMenuEntry::Header(title) => {
+                    rendered.push(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted_col)
+                            .truncate()
+                            .child(title)
+                            .into_any_element(),
+                    );
+                }
+                CtxMenuEntry::Separator => {
+                    rendered.push(
+                        div()
+                            .my(px(2.0))
+                            .h(px(1.0))
+                            .w_full()
+                            .bg(border_col)
+                            .into_any_element(),
+                    );
+                }
+                CtxMenuEntry::Action {
+                    id,
+                    label,
+                    danger,
+                    on_click,
+                } => {
+                    let color = if danger { danger_col } else { fg_col };
+                    rendered.push(
+                        div()
+                            .id(id)
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(color)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(list_active))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if let Some(cm) = this.context_menu.as_mut() {
+                                        if cm.open_path.len() > depth {
+                                            cm.open_path.truncate(depth);
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    let _span = PerfSpan::ui_with("explorer.context_action", id);
+                                    cx.stop_propagation();
+                                    this.context_menu = None;
+                                    on_click(this, window, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(label)
+                            .into_any_element(),
+                    );
+                }
+                CtxMenuEntry::Submenu { id, label, items } => {
+                    let is_open = open_path.get(depth).copied() == Some(id);
+                    // Prefer opening to the right; flip left when there is more free space on the left.
+                    let space_right = viewport_w - EDGE_MARGIN - (panel_x + MENU_W);
+                    let space_left = panel_x - EDGE_MARGIN;
+                    let open_left = space_right < MENU_W && space_left > space_right;
+                    let child_x = if open_left {
+                        (panel_x - MENU_W).max(EDGE_MARGIN)
+                    } else {
+                        (panel_x + MENU_W)
+                            .min((viewport_w - MENU_W - EDGE_MARGIN).max(EDGE_MARGIN))
+                    };
+
+                    let child_popup = if is_open {
+                        let sub_box = self.render_menu_panel(
+                            id,
+                            items,
+                            depth + 1,
+                            open_path,
+                            child_x,
+                            viewport_w,
+                            cx,
+                        );
+                        let (anchor, offset) = if open_left {
+                            (Anchor::TopRight, point(px(-2.0), px(-5.0)))
+                        } else {
+                            (Anchor::TopLeft, point(px(MENU_W - 10.0), px(-5.0)))
+                        };
+                        Some(
+                            deferred(
+                                anchored()
+                                    .anchor(anchor)
+                                    .offset(offset)
+                                    .snap_to_window_with_margin(Edges::all(px(EDGE_MARGIN)))
+                                    .child(sub_box),
+                            )
+                            .with_priority(12 + depth),
+                        )
+                    } else {
+                        None
+                    };
+
+                    rendered.push(
+                        h_flex()
+                            .id(id)
+                            .relative()
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .justify_between()
+                            .items_center()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(fg_col)
+                            .cursor_pointer()
+                            .bg(if is_open {
+                                list_active
+                            } else {
+                                transparent_black()
+                            })
+                            .hover(move |s| s.bg(list_active))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if let Some(cm) = this.context_menu.as_mut() {
+                                        if cm.open_path.get(depth).copied() != Some(id) {
+                                            cm.open_path.truncate(depth);
+                                            cm.open_path.push(id);
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cm) = this.context_menu.as_mut() {
+                                        cm.open_path.truncate(depth);
+                                        cm.open_path.push(id);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(div().flex_1().truncate().child(label))
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .xsmall()
+                                    .text_color(muted_col),
+                            )
+                            .when_some(child_popup, |row, popup| row.child(popup))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
+        v_flex()
+            .id(SharedString::from(format!("ctx-panel-{menu_id}")))
+            .w(px(MENU_W))
+            .p_1()
+            .gap(px(1.0))
+            .rounded_md()
+            .bg(bg_col)
+            .border_1()
+            .border_color(border_col)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .children(rendered)
+            .into_any_element()
+    }
+
+    fn build_diff_with_submenu(
+        ws_id: Uuid,
+        repo_root: PathBuf,
+        rel_opt: Option<String>,
+        is_dir: bool,
+        submenu_id: &'static str,
+        label: &str,
+        id_head: &'static str,
+        id_rev: &'static str,
+        id_br: &'static str,
+        id_tag: &'static str,
+    ) -> CtxMenuEntry {
+        let targets: [(&'static str, &'static str, GitDiffTargetKind); 4] = [
+            (id_head, "HEAD (Working Tree)", GitDiffTargetKind::Head),
+            (
+                id_rev,
+                "Specific Revision (Graph)...",
+                GitDiffTargetKind::RevisionGraph,
+            ),
+            (id_br, "Branch...", GitDiffTargetKind::Branch),
+            (id_tag, "Tag...", GitDiffTargetKind::Tag),
+        ];
+        let items = targets
+            .into_iter()
+            .map(|(sid, slabel, kind)| {
+                let root_d = repo_root.clone();
+                let rel_d = rel_opt.clone();
+                CtxMenuEntry::Action {
+                    id: sid,
+                    label: slabel.into(),
+                    danger: false,
+                    on_click: Box::new(move |this, _, cx| {
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.open_git_diff_with_tab(
+                                ws_id,
+                                root_d.clone(),
+                                rel_d.clone(),
+                                is_dir,
+                                kind,
+                                cx,
+                            );
+                        });
+                    }),
+                }
+            })
+            .collect();
+        CtxMenuEntry::Submenu {
+            id: submenu_id,
+            label: label.into(),
+            items,
+        }
+    }
+
+    fn build_move_to_group_submenu(
+        workspace_id: Uuid,
+        groups: &[(Uuid, String)],
+        submenu_id: &'static str,
+        ungroup_id: &'static str,
+        group_ids: [&'static str; 6],
+    ) -> Option<CtxMenuEntry> {
+        if groups.is_empty() {
+            return None;
+        }
+        let mut items: Vec<CtxMenuEntry> = Vec::new();
+        for (gi, (gid, gname)) in groups.iter().take(6).enumerate() {
+            let gid = *gid;
+            items.push(CtxMenuEntry::Action {
+                id: group_ids[gi],
+                label: gname.clone(),
+                danger: false,
+                on_click: Box::new(move |this, _, cx| {
+                    this.workbench.update(cx, |wb, cx| {
+                        wb.assign_workspace_to_group(workspace_id, Some(gid), cx);
+                    });
+                }),
+            });
+        }
+        items.push(CtxMenuEntry::Separator);
+        items.push(CtxMenuEntry::Action {
+            id: ungroup_id,
+            label: "Top-Level (Ungroup)".into(),
+            danger: false,
+            on_click: Box::new(move |this, _, cx| {
+                this.workbench.update(cx, |wb, cx| {
+                    wb.assign_workspace_to_group(workspace_id, None, cx);
+                });
+            }),
+        });
+        Some(CtxMenuEntry::Submenu {
+            id: submenu_id,
+            label: "Move to Group".into(),
+            items,
+        })
+    }
+
+    fn render_context_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        const MENU_W: f32 = 224.0;
+        const EDGE_MARGIN: f32 = 8.0;
+
+        let menu = self.context_menu.clone()?;
         let groups: Vec<(Uuid, String)> = self
             .workbench
             .read(cx)
@@ -1183,159 +1491,17 @@ impl ExplorerPanel {
             }
         };
         let has_clipboard = self.file_clipboard.is_some();
-        let git_sub_open = menu.git_submenu_open;
-        let diff_sub_open = menu.diff_submenu_open;
+        let mut entries: Vec<CtxMenuEntry> = vec![CtxMenuEntry::Header(header_title)];
 
-        let make_item = |id: &'static str,
-                         label: String,
-                         danger: bool,
-                         on_click: Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>,
-                         cx: &mut Context<Self>|
-         -> AnyElement {
-            let color = if danger { danger_col } else { fg_col };
-            div()
-                .id(id)
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .text_xs()
-                .text_color(color)
-                .cursor_pointer()
-                .hover(move |s| s.bg(list_active))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        let _span = PerfSpan::ui_with("explorer.context_action", id);
-                        cx.stop_propagation();
-                        this.context_menu = None;
-                        on_click(this, window, cx);
-                        cx.notify();
-                    }),
-                )
-                .child(label)
-                .into_any_element()
-        };
-        let mut actions: Vec<AnyElement> = vec![div()
-            .px_2()
-            .py(px(2.0))
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(muted_col)
-            .truncate()
-            .child(header_title)
-            .into_any_element()];
-        macro_rules! add_item {
-            ($id:expr, $label:expr, $danger:expr, $cb:expr $(,)?) => {
-                actions.push(make_item($id, $label, $danger, $cb, cx));
+        macro_rules! push_action {
+            ($vec:expr, $id:expr, $label:expr, $danger:expr, $cb:expr $(,)?) => {
+                $vec.push(CtxMenuEntry::Action {
+                    id: $id,
+                    label: $label,
+                    danger: $danger,
+                    on_click: $cb,
+                });
             };
-        }
-        macro_rules! push_git_history_and_diff {
-            ($ws_id:expr, $repo_root:expr, $rel_opt:expr, $is_dir:expr, $prefix:expr) => {{
-                let root_hist = $repo_root.clone();
-                let rel_hist: Option<String> = $rel_opt.clone();
-                let is_dir_h: bool = $is_dir;
-                let ws_h = $ws_id;
-                add_item!(
-                    concat!($prefix, "-git-hist"),
-                    "Git: Show History".into(),
-                    false,
-                    Box::new(move |this, _, cx| {
-                        this.workbench.update(cx, |wb, cx| {
-                            wb.open_git_history_tab(
-                                ws_h,
-                                root_hist.clone(),
-                                rel_hist.clone(),
-                                is_dir_h,
-                                cx,
-                            );
-                        });
-                    }),
-                );
-
-                actions.push(
-                    h_flex()
-                        .id(concat!($prefix, "-diff-with-toggle"))
-                        .px_2()
-                        .py_1()
-                        .justify_between()
-                        .items_center()
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(fg_col)
-                        .cursor_pointer()
-                        .bg(if diff_sub_open {
-                            list_active
-                        } else {
-                            transparent_black()
-                        })
-                        .hover(move |s| s.bg(list_active))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(cm) = this.context_menu.as_mut() {
-                                    cm.diff_submenu_open = !cm.diff_submenu_open;
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .child("Git: Diff with...")
-                        .child(
-                            div()
-                                .text_color(muted_col)
-                                .child(if diff_sub_open { "▾" } else { "▸" }),
-                        )
-                        .into_any_element(),
-                );
-
-                if diff_sub_open {
-                    let sub_targets: [(&'static str, &'static str, GitDiffTargetKind); 4] = [
-                        (
-                            concat!($prefix, "-diff-head"),
-                            "  ↳ HEAD (Working Tree)",
-                            GitDiffTargetKind::Head,
-                        ),
-                        (
-                            concat!($prefix, "-diff-rev"),
-                            "  ↳ Specific Revision (Graph)...",
-                            GitDiffTargetKind::RevisionGraph,
-                        ),
-                        (
-                            concat!($prefix, "-diff-br"),
-                            "  ↳ Branch...",
-                            GitDiffTargetKind::Branch,
-                        ),
-                        (
-                            concat!($prefix, "-diff-tag"),
-                            "  ↳ Tag...",
-                            GitDiffTargetKind::Tag,
-                        ),
-                    ];
-                    for (sid, slabel, kind) in sub_targets {
-                        let root_d = $repo_root.clone();
-                        let rel_d: Option<String> = $rel_opt.clone();
-                        let is_dir_d: bool = $is_dir;
-                        let ws_d = $ws_id;
-                        add_item!(
-                            sid,
-                            slabel.into(),
-                            false,
-                            Box::new(move |this, _, cx| {
-                                this.workbench.update(cx, |wb, cx| {
-                                    wb.open_git_diff_with_tab(
-                                        ws_d,
-                                        root_d.clone(),
-                                        rel_d.clone(),
-                                        is_dir_d,
-                                        kind,
-                                        cx,
-                                    );
-                                });
-                            }),
-                        );
-                    }
-                }
-            }};
         }
 
         match menu.target {
@@ -1348,95 +1514,101 @@ impl ExplorerPanel {
                 let p_term = path.clone();
                 let n_term = name.clone();
                 let e_term = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-open-term",
                     "Open in Terminal".into(),
                     false,
                     Box::new(move |this, _, cx| {
                         this.workbench.update(cx, |wb, cx| {
-                            wb.open_terminal_for(Some(p_term.clone()), n_term.clone(), e_term.clone(), cx);
+                            wb.open_terminal_for(
+                                Some(p_term.clone()),
+                                n_term.clone(),
+                                e_term.clone(),
+                                cx,
+                            );
                         });
                     }),
                 );
-                let ws_none_rel: Option<String> = None;
-                actions.push(
-                    h_flex()
-                        .id("ctx-ws-git-toggle")
-                        .px_2()
-                        .py_1()
-                        .justify_between()
-                        .items_center()
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(fg_col)
-                        .cursor_pointer()
-                        .bg(if git_sub_open {
-                            list_active
-                        } else {
-                            transparent_black()
-                        })
-                        .hover(move |s| s.bg(list_active))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(cm) = this.context_menu.as_mut() {
-                                    cm.git_submenu_open = !cm.git_submenu_open;
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .child("Git")
-                        .child(
-                            div()
-                                .text_color(muted_col)
-                                .child(if git_sub_open { "▾" } else { "▸" }),
-                        )
-                        .into_any_element(),
-                );
-                if git_sub_open {
-                    let view_items: [(&'static str, &'static str, GitViewKind); 6] = [
-                        ("ctx-ws-g-chg", "  ↳ Local Changes & Commit", GitViewKind::Changes),
-                        ("ctx-ws-g-log", "  ↳ Log / Graph & Branches", GitViewKind::LogGraph),
-                        ("ctx-ws-g-rev", "  ↳ Agent Review & Baseline", GitViewKind::Review),
-                        ("ctx-ws-g-cf", "  ↳ Merge Conflicts", GitViewKind::Conflicts),
-                        ("ctx-ws-g-rb", "  ↳ Interactive Rebase", GitViewKind::InteractiveRebase),
-                        ("ctx-ws-g-tools", "  ↳ Stash / Shelf / Worktrees", GitViewKind::Tools),
-                    ];
-                    for (vid, vlabel, vkind) in view_items {
-                        add_item!(
-                            vid,
-                            vlabel.into(),
-                            false,
-                            Box::new(move |this, _, cx| {
-                                this.workbench.update(cx, |wb, cx| {
-                                    wb.open_git_view_tab(workspace_id, vkind, cx);
-                                });
-                            }),
-                        );
-                    }
-                    push_git_history_and_diff!(workspace_id, path, ws_none_rel, true, "ctx-ws");
-                    let op_items: [(&'static str, &'static str, GitQuickOp); 3] = [
-                        ("ctx-ws-g-fetch", "  ↳ Fetch", GitQuickOp::Fetch),
-                        ("ctx-ws-g-pull", "  ↳ Pull", GitQuickOp::Pull),
-                        ("ctx-ws-g-push", "  ↳ Push", GitQuickOp::Push),
-                    ];
-                    for (oid, olabel, okind) in op_items {
-                        add_item!(
-                            oid,
-                            olabel.into(),
-                            false,
-                            Box::new(move |this, _, cx| {
-                                this.workbench.update(cx, |wb, cx| {
-                                    wb.run_git_quick_op(workspace_id, okind, cx);
-                                });
-                            }),
-                        );
-                    }
+
+                // Floating Git submenu (with nested floating Diff with... submenu!)
+                let mut git_items: Vec<CtxMenuEntry> = Vec::new();
+                let view_items: [(&'static str, &'static str, GitViewKind); 6] = [
+                    ("ctx-ws-g-chg", "Local Changes & Commit", GitViewKind::Changes),
+                    ("ctx-ws-g-log", "Log / Graph & Branches", GitViewKind::LogGraph),
+                    ("ctx-ws-g-rev", "Agent Review & Baseline", GitViewKind::Review),
+                    ("ctx-ws-g-cf", "Merge Conflicts", GitViewKind::Conflicts),
+                    ("ctx-ws-g-rb", "Interactive Rebase", GitViewKind::InteractiveRebase),
+                    ("ctx-ws-g-tools", "Stash / Shelf / Worktrees", GitViewKind::Tools),
+                ];
+                for (vid, vlabel, vkind) in view_items {
+                    push_action!(
+                        git_items,
+                        vid,
+                        vlabel.into(),
+                        false,
+                        Box::new(move |this, _, cx| {
+                            this.workbench.update(cx, |wb, cx| {
+                                wb.open_git_view_tab(workspace_id, vkind, cx);
+                            });
+                        }),
+                    );
                 }
+                git_items.push(CtxMenuEntry::Separator);
+                let root_hist = path.clone();
+                push_action!(
+                    git_items,
+                    "ctx-ws-git-hist",
+                    "Show History".into(),
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.open_git_history_tab(workspace_id, root_hist.clone(), None, true, cx);
+                        });
+                    }),
+                );
+                git_items.push(Self::build_diff_with_submenu(
+                    workspace_id,
+                    path.clone(),
+                    None,
+                    true,
+                    "ctx-ws-diff-sub",
+                    "Diff with...",
+                    "ctx-ws-diff-head",
+                    "ctx-ws-diff-rev",
+                    "ctx-ws-diff-br",
+                    "ctx-ws-diff-tag",
+                ));
+                git_items.push(CtxMenuEntry::Separator);
+                let op_items: [(&'static str, &'static str, GitQuickOp); 3] = [
+                    ("ctx-ws-g-fetch", "Fetch", GitQuickOp::Fetch),
+                    ("ctx-ws-g-pull", "Pull", GitQuickOp::Pull),
+                    ("ctx-ws-g-push", "Push", GitQuickOp::Push),
+                ];
+                for (oid, olabel, okind) in op_items {
+                    push_action!(
+                        git_items,
+                        oid,
+                        olabel.into(),
+                        false,
+                        Box::new(move |this, _, cx| {
+                            this.workbench.update(cx, |wb, cx| {
+                                wb.run_git_quick_op(workspace_id, okind, cx);
+                            });
+                        }),
+                    );
+                }
+                entries.push(CtxMenuEntry::Submenu {
+                    id: "ctx-ws-git-sub",
+                    label: "Git".into(),
+                    items: git_items,
+                });
+
+                entries.push(CtxMenuEntry::Separator);
                 let p_nf = path.clone();
                 let e_nf = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-ws-newfile",
                     "New File...".into(),
                     false,
@@ -1453,7 +1625,8 @@ impl ExplorerPanel {
                 );
                 let p_nd = path.clone();
                 let e_nd = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-ws-newdir",
                     "New Folder...".into(),
                     false,
@@ -1471,7 +1644,8 @@ impl ExplorerPanel {
                 if has_clipboard {
                     let p_pst = path.clone();
                     let e_pst = env.clone();
-                    add_item!(
+                    push_action!(
+                        entries,
                         "ctx-ws-paste",
                         "Paste".into(),
                         false,
@@ -1480,40 +1654,25 @@ impl ExplorerPanel {
                         }),
                     );
                 }
-                for (gi, (gid, gname)) in groups.iter().take(6).enumerate() {
-                    let gid = *gid;
-                    let item_id: &'static str = match gi {
-                        0 => "ctx-mv-g0",
-                        1 => "ctx-mv-g1",
-                        2 => "ctx-mv-g2",
-                        3 => "ctx-mv-g3",
-                        4 => "ctx-mv-g4",
-                        _ => "ctx-mv-g5",
-                    };
-                    add_item!(
-                        item_id,
-                        format!("Move to Group: {gname}"),
-                        false,
-                        Box::new(move |this, _, cx| {
-                            this.workbench.update(cx, |wb, cx| {
-                                wb.assign_workspace_to_group(workspace_id, Some(gid), cx);
-                            });
-                        }),
-                    );
+                if let Some(mv_sub) = Self::build_move_to_group_submenu(
+                    workspace_id,
+                    &groups,
+                    "ctx-ws-mv-sub",
+                    "ctx-mv-ungroup",
+                    [
+                        "ctx-mv-g0",
+                        "ctx-mv-g1",
+                        "ctx-mv-g2",
+                        "ctx-mv-g3",
+                        "ctx-mv-g4",
+                        "ctx-mv-g5",
+                    ],
+                ) {
+                    entries.push(mv_sub);
                 }
-                if !groups.is_empty() {
-                    add_item!(
-                        "ctx-mv-ungroup",
-                        "Move to Top-Level (Ungroup)".into(),
-                        false,
-                        Box::new(move |this, _, cx| {
-                            this.workbench.update(cx, |wb, cx| {
-                                wb.assign_workspace_to_group(workspace_id, None, cx);
-                            });
-                        }),
-                    );
-                }
-                add_item!(
+                entries.push(CtxMenuEntry::Separator);
+                push_action!(
+                    entries,
                     "ctx-rm-ws",
                     "Remove Workspace".into(),
                     true,
@@ -1532,7 +1691,8 @@ impl ExplorerPanel {
             } => {
                 let p_nf = path.clone();
                 let e_nf = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-sub-newfile",
                     "New File...".into(),
                     false,
@@ -1549,7 +1709,8 @@ impl ExplorerPanel {
                 );
                 let p_nd = path.clone();
                 let e_nd = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-sub-newdir",
                     "New Folder...".into(),
                     false,
@@ -1564,9 +1725,10 @@ impl ExplorerPanel {
                         );
                     }),
                 );
-                actions.push(div().my(px(2.0)).h(px(1.0)).w_full().bg(border_col).into_any_element());
+                entries.push(CtxMenuEntry::Separator);
                 let p_cp = path.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-sub-copy",
                     "Copy".into(),
                     false,
@@ -1581,7 +1743,8 @@ impl ExplorerPanel {
                     }),
                 );
                 let p_cut = path.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-sub-cut",
                     "Cut".into(),
                     false,
@@ -1598,7 +1761,8 @@ impl ExplorerPanel {
                 if has_clipboard {
                     let p_pst = path.clone();
                     let e_pst = env.clone();
-                    add_item!(
+                    push_action!(
+                        entries,
                         "ctx-sub-paste",
                         "Paste".into(),
                         false,
@@ -1609,7 +1773,8 @@ impl ExplorerPanel {
                 }
                 let p_ren = path.clone();
                 let e_ren = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-sub-rename",
                     "Rename...".into(),
                     false,
@@ -1625,7 +1790,8 @@ impl ExplorerPanel {
                     }),
                 );
                 let p_abs = path.to_string_lossy().to_string();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-sub-cp-path",
                     "Copy Path".into(),
                     false,
@@ -1642,7 +1808,8 @@ impl ExplorerPanel {
                     .to_string_lossy()
                     .replace('\\', "/");
                 let rel_str_cp = rel_str.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-sub-cp-rel",
                     "Copy Relative Path".into(),
                     false,
@@ -1653,7 +1820,7 @@ impl ExplorerPanel {
                         });
                     }),
                 );
-                actions.push(div().my(px(2.0)).h(px(1.0)).w_full().bg(border_col).into_any_element());
+                entries.push(CtxMenuEntry::Separator);
                 let p_term = path.clone();
                 let title = path
                     .file_name()
@@ -1661,7 +1828,8 @@ impl ExplorerPanel {
                     .unwrap_or("Terminal")
                     .to_string();
                 let e_term = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-sub-term",
                     "Open Folder in Terminal".into(),
                     false,
@@ -1676,74 +1844,74 @@ impl ExplorerPanel {
                         });
                     }),
                 );
-                let sub_rel_opt = Some(rel_str);
-                actions.push(
-                    h_flex()
-                        .id("ctx-sub-git-toggle")
-                        .px_2()
-                        .py_1()
-                        .justify_between()
-                        .items_center()
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(fg_col)
-                        .cursor_pointer()
-                        .bg(if git_sub_open {
-                            list_active
-                        } else {
-                            transparent_black()
-                        })
-                        .hover(move |s| s.bg(list_active))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(cm) = this.context_menu.as_mut() {
-                                    cm.git_submenu_open = !cm.git_submenu_open;
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .child("Git")
-                        .child(
-                            div()
-                                .text_color(muted_col)
-                                .child(if git_sub_open { "▾" } else { "▸" }),
-                        )
-                        .into_any_element(),
+
+                // Floating Git submenu for SubFolder
+                let mut git_items: Vec<CtxMenuEntry> = Vec::new();
+                let root_hist = workspace_root.clone();
+                let rel_hist = Some(rel_str.clone());
+                push_action!(
+                    git_items,
+                    "ctx-sub-git-hist",
+                    "Show History".into(),
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.open_git_history_tab(
+                                workspace_id,
+                                root_hist.clone(),
+                                rel_hist.clone(),
+                                true,
+                                cx,
+                            );
+                        });
+                    }),
                 );
-                if git_sub_open {
-                    push_git_history_and_diff!(
-                        workspace_id,
-                        workspace_root,
-                        sub_rel_opt,
-                        true,
-                        "ctx-sub"
-                    );
-                    add_item!(
-                        "ctx-sub-g-chg",
-                        "  ↳ Local Changes & Commit".into(),
-                        false,
-                        Box::new(move |this, _, cx| {
-                            this.workbench.update(cx, |wb, cx| {
-                                wb.open_git_view_tab(workspace_id, GitViewKind::Changes, cx);
-                            });
-                        }),
-                    );
-                    add_item!(
-                        "ctx-sub-g-log",
-                        "  ↳ Log / Graph & Branches".into(),
-                        false,
-                        Box::new(move |this, _, cx| {
-                            this.workbench.update(cx, |wb, cx| {
-                                wb.open_git_view_tab(workspace_id, GitViewKind::LogGraph, cx);
-                            });
-                        }),
-                    );
-                }
+                git_items.push(Self::build_diff_with_submenu(
+                    workspace_id,
+                    workspace_root.clone(),
+                    Some(rel_str),
+                    true,
+                    "ctx-sub-diff-sub",
+                    "Diff with...",
+                    "ctx-sub-diff-head",
+                    "ctx-sub-diff-rev",
+                    "ctx-sub-diff-br",
+                    "ctx-sub-diff-tag",
+                ));
+                git_items.push(CtxMenuEntry::Separator);
+                push_action!(
+                    git_items,
+                    "ctx-sub-g-chg",
+                    "Local Changes & Commit".into(),
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.open_git_view_tab(workspace_id, GitViewKind::Changes, cx);
+                        });
+                    }),
+                );
+                push_action!(
+                    git_items,
+                    "ctx-sub-g-log",
+                    "Log / Graph & Branches".into(),
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.open_git_view_tab(workspace_id, GitViewKind::LogGraph, cx);
+                        });
+                    }),
+                );
+                entries.push(CtxMenuEntry::Submenu {
+                    id: "ctx-sub-git-sub",
+                    label: "Git".into(),
+                    items: git_items,
+                });
+
+                entries.push(CtxMenuEntry::Separator);
                 let p_ref = path.clone();
                 let e_ref = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-sub-ref",
                     "Refresh Folder".into(),
                     false,
@@ -1753,7 +1921,8 @@ impl ExplorerPanel {
                 );
                 let p_del = path.clone();
                 let e_del = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-sub-del",
                     "Delete Folder".into(),
                     true,
@@ -1775,7 +1944,8 @@ impl ExplorerPanel {
                     .replace('\\', "/");
 
                 let p_open = path.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-file-open",
                     "Open".into(),
                     false,
@@ -1785,9 +1955,10 @@ impl ExplorerPanel {
                         });
                     }),
                 );
-                actions.push(div().my(px(2.0)).h(px(1.0)).w_full().bg(border_col).into_any_element());
+                entries.push(CtxMenuEntry::Separator);
                 let p_cp = path.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-file-copy",
                     "Copy".into(),
                     false,
@@ -1802,7 +1973,8 @@ impl ExplorerPanel {
                     }),
                 );
                 let p_cut = path.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-file-cut",
                     "Cut".into(),
                     false,
@@ -1819,7 +1991,8 @@ impl ExplorerPanel {
                 if has_clipboard {
                     if let Some(parent) = path.parent().map(|p| p.to_path_buf()) {
                         let e_pst = env.clone();
-                        add_item!(
+                        push_action!(
+                            entries,
                             "ctx-file-paste",
                             "Paste in Folder".into(),
                             false,
@@ -1831,7 +2004,8 @@ impl ExplorerPanel {
                 }
                 let p_dup = path.clone();
                 let e_dup = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-file-dup",
                     "Duplicate".into(),
                     false,
@@ -1841,7 +2015,8 @@ impl ExplorerPanel {
                 );
                 let p_ren = path.clone();
                 let e_ren = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-file-rename",
                     "Rename...".into(),
                     false,
@@ -1857,7 +2032,8 @@ impl ExplorerPanel {
                     }),
                 );
                 let p_abs = path.to_string_lossy().to_string();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-file-cp-path",
                     "Copy Path".into(),
                     false,
@@ -1869,7 +2045,8 @@ impl ExplorerPanel {
                     }),
                 );
                 let rel_cp = rel_path.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-file-cp-rel",
                     "Copy Relative Path".into(),
                     false,
@@ -1881,17 +2058,41 @@ impl ExplorerPanel {
                     }),
                 );
 
-                // Git File Actions + Diff with... submenu (opens directly as Editor tabs!)
-                actions.push(div().my(px(2.0)).h(px(1.0)).w_full().bg(border_col).into_any_element());
-                let file_rel_opt = Some(rel_path);
-                push_git_history_and_diff!(
+                // Git File Actions + floating Diff with... submenu
+                entries.push(CtxMenuEntry::Separator);
+                let root_hist = workspace_root.clone();
+                let rel_hist = Some(rel_path.clone());
+                push_action!(
+                    entries,
+                    "ctx-file-git-hist",
+                    "Git: Show History".into(),
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.open_git_history_tab(
+                                workspace_id,
+                                root_hist.clone(),
+                                rel_hist.clone(),
+                                false,
+                                cx,
+                            );
+                        });
+                    }),
+                );
+                entries.push(Self::build_diff_with_submenu(
                     workspace_id,
                     workspace_root,
-                    file_rel_opt,
+                    Some(rel_path),
                     false,
-                    "ctx-file"
-                );
-                add_item!(
+                    "ctx-file-diff-sub",
+                    "Git: Diff with...",
+                    "ctx-file-diff-head",
+                    "ctx-file-diff-rev",
+                    "ctx-file-diff-br",
+                    "ctx-file-diff-tag",
+                ));
+                push_action!(
+                    entries,
                     "ctx-file-g-chg",
                     "Git: Local Changes & Commit".into(),
                     false,
@@ -1902,10 +2103,11 @@ impl ExplorerPanel {
                     }),
                 );
 
-                actions.push(div().my(px(2.0)).h(px(1.0)).w_full().bg(border_col).into_any_element());
+                entries.push(CtxMenuEntry::Separator);
                 let p_del = path.clone();
                 let e_del = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-file-del",
                     "Delete File".into(),
                     true,
@@ -1921,7 +2123,8 @@ impl ExplorerPanel {
             } => {
                 let n = name.clone();
                 let e = env.clone();
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-term-open",
                     "Open Terminal".into(),
                     false,
@@ -1931,40 +2134,25 @@ impl ExplorerPanel {
                         });
                     }),
                 );
-                for (gi, (gid, gname)) in groups.iter().take(6).enumerate() {
-                    let gid = *gid;
-                    let item_id: &'static str = match gi {
-                        0 => "ctx-tmv-g0",
-                        1 => "ctx-tmv-g1",
-                        2 => "ctx-tmv-g2",
-                        3 => "ctx-tmv-g3",
-                        4 => "ctx-tmv-g4",
-                        _ => "ctx-tmv-g5",
-                    };
-                    add_item!(
-                        item_id,
-                        format!("Move to Group: {gname}"),
-                        false,
-                        Box::new(move |this, _, cx| {
-                            this.workbench.update(cx, |wb, cx| {
-                                wb.assign_workspace_to_group(workspace_id, Some(gid), cx);
-                            });
-                        }),
-                    );
+                if let Some(mv_sub) = Self::build_move_to_group_submenu(
+                    workspace_id,
+                    &groups,
+                    "ctx-term-mv-sub",
+                    "ctx-tmv-ungroup",
+                    [
+                        "ctx-tmv-g0",
+                        "ctx-tmv-g1",
+                        "ctx-tmv-g2",
+                        "ctx-tmv-g3",
+                        "ctx-tmv-g4",
+                        "ctx-tmv-g5",
+                    ],
+                ) {
+                    entries.push(mv_sub);
                 }
-                if !groups.is_empty() {
-                    add_item!(
-                        "ctx-tmv-ungroup",
-                        "Move to Top-Level (Ungroup)".into(),
-                        false,
-                        Box::new(move |this, _, cx| {
-                            this.workbench.update(cx, |wb, cx| {
-                                wb.assign_workspace_to_group(workspace_id, None, cx);
-                            });
-                        }),
-                    );
-                }
-                add_item!(
+                entries.push(CtxMenuEntry::Separator);
+                push_action!(
+                    entries,
                     "ctx-term-rm",
                     "Remove Workspace".into(),
                     true,
@@ -1976,7 +2164,8 @@ impl ExplorerPanel {
                 );
             }
             ContextTarget::Group { group_id, name: _ } => {
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-grp-dir",
                     "Add Directory Workspace (Explorer)...".into(),
                     false,
@@ -1984,7 +2173,8 @@ impl ExplorerPanel {
                         this.pick_directory_workspaces(Some(group_id), cx);
                     }),
                 );
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-grp-term",
                     "Add Terminal Workspace...".into(),
                     false,
@@ -1998,7 +2188,8 @@ impl ExplorerPanel {
                         );
                     }),
                 );
-                add_item!(
+                push_action!(
+                    entries,
                     "ctx-grp-sub",
                     "New Sub-Group...".into(),
                     false,
@@ -2012,7 +2203,9 @@ impl ExplorerPanel {
                         );
                     }),
                 );
-                add_item!(
+                entries.push(CtxMenuEntry::Separator);
+                push_action!(
+                    entries,
                     "ctx-grp-del",
                     "Delete Group (Keep Children)".into(),
                     true,
@@ -2025,52 +2218,67 @@ impl ExplorerPanel {
             }
         }
 
-        // Clamp context menu nicely inside sidebar area (with scroll if tall)
-        let top = (f32::from(menu.position.y) - 36.0).clamp(28.0, 420.0);
-        let left = (f32::from(menu.position.x) - 48.0).clamp(8.0, 90.0);
+        let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width);
+        let pos_x = f32::from(menu.position.x);
+        let root_open_left = pos_x + MENU_W > vw - EDGE_MARGIN;
+        let root_x = if root_open_left {
+            (pos_x - MENU_W).max(EDGE_MARGIN)
+        } else {
+            pos_x.max(EDGE_MARGIN)
+        };
+        let root_panel = self.render_menu_panel(
+            "root",
+            entries,
+            0,
+            &menu.open_path,
+            root_x,
+            vw,
+            cx,
+        );
 
         Some(
             div()
-                .absolute()
-                .inset_0()
-                // Dismiss backdrop as sibling behind the menu so clicks on menu items never bubble into it
                 .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.context_menu = None;
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, _, _, cx| {
-                                this.context_menu = None;
-                                cx.notify();
-                            }),
-                        ),
+                    deferred(
+                        anchored()
+                            .position(point(px(0.0), px(0.0)))
+                            .child(
+                                div()
+                                    .id("explorer-ctx-backdrop")
+                                    .w(viewport.width)
+                                    .h(viewport.height)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.context_menu = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.context_menu = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .with_priority(10),
                 )
                 .child(
-                    v_flex()
-                        .id("explorer-ctx-menu")
-                        .absolute()
-                        .top(px(top))
-                        .left(px(left))
-                        .w(px(230.0))
-                        .max_h(px(440.0))
-                        .overflow_y_scroll()
-                        .p_1()
-                        .gap(px(2.0))
-                        .rounded_md()
-                        .bg(bg_col)
-                        .border_1()
-                        .border_color(border_col)
-                        .shadow_lg()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .children(actions),
+                    deferred(
+                        anchored()
+                            .anchor(if root_open_left {
+                                Anchor::TopRight
+                            } else {
+                                Anchor::TopLeft
+                            })
+                            .position(menu.position)
+                            .snap_to_window_with_margin(Edges::all(px(EDGE_MARGIN)))
+                            .child(root_panel),
+                    )
+                    .with_priority(11),
                 )
                 .into_any_element(),
         )
@@ -2078,7 +2286,7 @@ impl ExplorerPanel {
 }
 
 impl Render for ExplorerPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg_sidebar = cx.theme().sidebar;
         let fg = cx.theme().foreground;
         let border = cx.theme().border;
@@ -2295,7 +2503,7 @@ impl Render for ExplorerPanel {
                     .p_1()
                     .child(tree_body),
             )
-            .when_some(self.render_context_menu(cx), |this, cm| this.child(cm))
+            .when_some(self.render_context_menu(window, cx), |this, cm| this.child(cm))
     }
 }
 
