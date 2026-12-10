@@ -1,3 +1,4 @@
+use crate::panels::git::GitPanel;
 use crate::panels::git_views::{
     DiffTabRequest, DiffTabView, GitHistoryTabRequest, GitHistoryTabView, HistoryPickerMode,
 };
@@ -38,6 +39,7 @@ pub enum TabBody {
     },
     Diff(Entity<DiffTabView>),
     GitHistory(Entity<GitHistoryTabView>),
+    GitWorkbench(Entity<GitPanel>),
 }
 
 pub struct OpenTab {
@@ -242,7 +244,39 @@ impl EditorPanel {
                 1,
                 1,
             )),
+            TabBody::GitWorkbench(view) => Some((
+                format!("GIT • {}", view.read(cx).branch_badge()),
+                tab.title.clone(),
+                1,
+                1,
+            )),
         }
+    }
+
+    /// Opens (or activates if already open) the Git Workbench (`Changes / Log / Review / Conflicts / Rebase / Stash`)
+    /// as a first-class tab inside `EditorPanel`.
+    pub fn open_git_workbench_tab(
+        &mut self,
+        title: String,
+        git: Entity<GitPanel>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = PathBuf::from("git://workbench");
+        if let Some(existing_ix) = self.tabs.iter().position(|t| t.path == key) {
+            self.tabs[existing_ix].title = title;
+            self.active_index = Some(existing_ix);
+        } else {
+            self.tabs.push(OpenTab {
+                path: key,
+                title,
+                is_untitled: true,
+                body: TabBody::GitWorkbench(git),
+            });
+            self.active_index = Some(self.tabs.len() - 1);
+        }
+        self.status_notice = None;
+        self.sync_open_count(cx);
+        cx.notify();
     }
 
     /// Opens (or activates if already open) a standalone Diff tab inside EditorPanel.
@@ -726,7 +760,10 @@ impl EditorPanel {
                     *visible_lines = lines;
                 }
             }
-            TabBody::Binary { .. } | TabBody::Diff(_) | TabBody::GitHistory(_) => {}
+            TabBody::Binary { .. }
+            | TabBody::Diff(_)
+            | TabBody::GitHistory(_)
+            | TabBody::GitWorkbench(_) => {}
         }
         cx.notify();
     }
@@ -938,7 +975,9 @@ impl Render for EditorPanel {
                                 };
                                 let tab_icon: Option<IconName> = match &tab.body {
                                     TabBody::Diff(_) => Some(IconName::GitCompare),
-                                    TabBody::GitHistory(_) => Some(IconName::GitBranch),
+                                    TabBody::GitHistory(_) | TabBody::GitWorkbench(_) => {
+                                        Some(IconName::GitBranch)
+                                    }
                                     _ => None,
                                 };
                                 h_flex()
@@ -1368,6 +1407,12 @@ impl Render for EditorPanel {
                         .child(view.clone())
                         .into_any_element(),
                     TabBody::GitHistory(view) => div()
+                        .flex_1()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(view.clone())
+                        .into_any_element(),
+                    TabBody::GitWorkbench(view) => div()
                         .flex_1()
                         .size_full()
                         .overflow_hidden()

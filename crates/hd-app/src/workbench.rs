@@ -1,11 +1,11 @@
 use crate::actions::*;
 use crate::panels::editor::EditorPanel;
 use crate::panels::explorer::ExplorerPanel;
-use crate::panels::git::GitPanel;
+use crate::panels::git::{GitPanel, GitSubTab};
 use crate::panels::search::SearchPanel;
 use crate::panels::settings::SettingsPanel;
 use crate::panels::terminal::TerminalPanel;
-use crate::state::{WorkbenchEvent, WorkbenchModel};
+use crate::state::{GitQuickOp, GitViewKind, WorkbenchEvent, WorkbenchModel};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -37,7 +37,6 @@ pub enum LeftSidebarTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainViewTab {
     Editor,
-    Git,
     Settings,
 }
 
@@ -102,6 +101,17 @@ impl WorkbenchView {
             | WorkbenchEvent::OpenGitHistoryTab { .. } => {
                 this.active_main = MainViewTab::Editor;
                 cx.notify();
+            }
+            WorkbenchEvent::OpenGitViewTab { view } => {
+                this.open_git_in_editor_tab(*view, cx);
+            }
+            WorkbenchEvent::RunGitQuickOp { op } => {
+                let op = *op;
+                this.git.update(cx, |g, cx| match op {
+                    GitQuickOp::Fetch => g.trigger_fetch(cx),
+                    GitQuickOp::Pull => g.trigger_pull(cx),
+                    GitQuickOp::Push => g.trigger_push(cx),
+                });
             }
             WorkbenchEvent::OpenTerminalAt { .. } => {
                 this.terminal_open = true;
@@ -232,6 +242,30 @@ impl WorkbenchView {
 
     fn select_main(&mut self, tab: MainViewTab, cx: &mut Context<Self>) {
         self.active_main = tab;
+        cx.notify();
+    }
+
+    fn open_git_in_editor_tab(&mut self, view: GitViewKind, cx: &mut Context<Self>) {
+        let sub_tab = match view {
+            GitViewKind::Changes => GitSubTab::Changes,
+            GitViewKind::LogGraph => GitSubTab::LogGraph,
+            GitViewKind::Review => GitSubTab::Review,
+            GitViewKind::Conflicts => GitSubTab::Conflicts,
+            GitViewKind::InteractiveRebase => GitSubTab::InteractiveRebase,
+            GitViewKind::Tools => GitSubTab::Tools,
+        };
+        let ws_name = self
+            .workbench
+            .read(cx)
+            .active_workspace()
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| "Git".into());
+        let title = format!("Git: {ws_name}");
+        self.git.update(cx, |g, cx| g.select_sub_tab(sub_tab, cx));
+        let git_ent = self.git.clone();
+        self.editor
+            .update(cx, |e, cx| e.open_git_workbench_tab(title, git_ent, cx));
+        self.active_main = MainViewTab::Editor;
         cx.notify();
     }
 
@@ -659,10 +693,10 @@ impl WorkbenchView {
                                                 this.terminal.update(cx, |t, cx| t.clear_active_buffer(cx))
                                             }
                                             "Focus Git & Review Panel" => {
-                                                this.select_main(MainViewTab::Git, cx);
+                                                this.open_git_in_editor_tab(GitViewKind::Changes, cx);
                                             }
                                             "Create Agent Review Baseline" => {
-                                                this.select_main(MainViewTab::Git, cx);
+                                                this.open_git_in_editor_tab(GitViewKind::Review, cx);
                                                 this.git.update(cx, |g, cx| g.create_review_baseline(cx));
                                             }
                                             "Switch Workspace" => {
@@ -963,7 +997,7 @@ impl Render for WorkbenchView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusGit, _, cx| {
-                this.select_main(MainViewTab::Git, cx);
+                this.open_git_in_editor_tab(GitViewKind::Changes, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.select_main(MainViewTab::Settings, cx);
@@ -1031,7 +1065,7 @@ impl Render for WorkbenchView {
                 });
             }))
             .on_action(cx.listener(|this, _: &CreateReviewBaseline, _, cx| {
-                this.select_main(MainViewTab::Git, cx);
+                this.open_git_in_editor_tab(GitViewKind::Review, cx);
                 this.git.update(cx, |g, cx| g.create_review_baseline(cx));
             }))
             .on_action(cx.listener(|this, _: &NewTerminalTab, _, cx| {
@@ -1051,7 +1085,6 @@ impl Render for WorkbenchView {
                 let srch_active =
                     self.left_sidebar_open && self.active_sidebar == LeftSidebarTab::Search;
                 let ed_active = self.active_main == MainViewTab::Editor;
-                let git_active = self.active_main == MainViewTab::Git;
                 let set_active = self.active_main == MainViewTab::Settings;
                 let term_active = self.terminal_open;
                 let accent = theme.primary;
@@ -1083,7 +1116,6 @@ impl Render for WorkbenchView {
 
                 let main_view: AnyElement = match self.active_main {
                     MainViewTab::Editor => self.editor.clone().into_any_element(),
-                    MainViewTab::Git => self.git.clone().into_any_element(),
                     MainViewTab::Settings => self.settings.clone().into_any_element(),
                 };
 
@@ -1187,17 +1219,6 @@ impl Render for WorkbenchView {
                                             })),
                                     ))
                                     .child(act_wrap(
-                                        git_active,
-                                        Button::new("act-git")
-                                            .small()
-                                            .ghost()
-                                            .icon(IconName::GitBranch)
-                                            .tooltip("Git & Review (Ctrl+Shift+G)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.select_main(MainViewTab::Git, cx);
-                                            })),
-                                    ))
-                                    .child(act_wrap(
                                         term_active,
                                         Button::new("act-term")
                                             .small()
@@ -1297,7 +1318,7 @@ impl Render for WorkbenchView {
                                     .cursor_pointer()
                                     .label(format!("⎇ {branch_badge}"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.select_main(MainViewTab::Git, cx);
+                                        this.open_git_in_editor_tab(GitViewKind::Changes, cx);
                                     })),
                             )
                             .child(div().text_color(theme.muted_foreground).child(status_msg)),

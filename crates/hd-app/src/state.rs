@@ -24,6 +24,23 @@ pub enum GitDiffTargetKind {
     Tag,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitViewKind {
+    Changes,
+    LogGraph,
+    Review,
+    Conflicts,
+    InteractiveRebase,
+    Tools,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitQuickOp {
+    Fetch,
+    Pull,
+    Push,
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkbenchEvent {
     OpenFile {
@@ -48,6 +65,12 @@ pub enum WorkbenchEvent {
         rel_path: Option<String>,
         is_dir: bool,
         target: Option<GitDiffTargetKind>,
+    },
+    OpenGitViewTab {
+        view: GitViewKind,
+    },
+    RunGitQuickOp {
+        op: GitQuickOp,
     },
     RunCommandInTerminal {
         command: String,
@@ -466,6 +489,26 @@ impl WorkbenchModel {
         cx: &mut Context<Self>,
     ) {
         cx.emit(WorkbenchEvent::OpenTerminalAt { cwd, title, env });
+    }
+
+    pub fn open_git_view_tab(
+        &mut self,
+        workspace_id: uuid::Uuid,
+        view: GitViewKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_workspace(workspace_id, cx);
+        cx.emit(WorkbenchEvent::OpenGitViewTab { view });
+    }
+
+    pub fn run_git_quick_op(
+        &mut self,
+        workspace_id: uuid::Uuid,
+        op: GitQuickOp,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_workspace(workspace_id, cx);
+        cx.emit(WorkbenchEvent::RunGitQuickOp { op });
     }
 
     pub fn open_diff_tab(

@@ -1,5 +1,7 @@
 use crate::perf_log::PerfSpan;
-use crate::state::{DraggedTreePath, GitDiffTargetKind, WorkbenchEvent, WorkbenchModel};
+use crate::state::{
+    DraggedTreePath, GitDiffTargetKind, GitQuickOp, GitViewKind, WorkbenchEvent, WorkbenchModel,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
@@ -64,6 +66,7 @@ enum ContextTarget {
 struct ContextMenuState {
     position: Point<Pixels>,
     target: ContextTarget,
+    git_submenu_open: bool,
     diff_submenu_open: bool,
 }
 
@@ -772,6 +775,7 @@ impl ExplorerPanel {
                                             group_id: gid,
                                             name: gname.clone(),
                                         },
+                                        git_submenu_open: false,
                                         diff_submenu_open: false,
                                     });
                                     cx.notify();
@@ -854,7 +858,8 @@ impl ExplorerPanel {
                                                 name: ws_name_ctx.clone(),
                                                 env: ws_env_ctx.clone(),
                                             },
-                                            diff_submenu_open: false,
+                                            git_submenu_open: false,
+                                        diff_submenu_open: false,
                                         });
                                         cx.notify();
                                     }),
@@ -961,7 +966,8 @@ impl ExplorerPanel {
                                                     path: root_ctx.clone(),
                                                     env: env_ctx.clone(),
                                                 },
-                                                diff_submenu_open: false,
+                                                git_submenu_open: false,
+                                        diff_submenu_open: false,
                                             });
                                             cx.notify();
                                         }),
@@ -1089,7 +1095,8 @@ impl ExplorerPanel {
                                             this.context_menu = Some(ContextMenuState {
                                                 position: ev.position,
                                                 target,
-                                                diff_submenu_open: false,
+                                                git_submenu_open: false,
+                                        diff_submenu_open: false,
                                             });
                                             cx.notify();
                                         }),
@@ -1176,6 +1183,7 @@ impl ExplorerPanel {
             }
         };
         let has_clipboard = self.file_clipboard.is_some();
+        let git_sub_open = menu.git_submenu_open;
         let diff_sub_open = menu.diff_submenu_open;
 
         let make_item = |id: &'static str,
@@ -1351,7 +1359,81 @@ impl ExplorerPanel {
                     }),
                 );
                 let ws_none_rel: Option<String> = None;
-                push_git_history_and_diff!(workspace_id, path, ws_none_rel, true, "ctx-ws");
+                actions.push(
+                    h_flex()
+                        .id("ctx-ws-git-toggle")
+                        .px_2()
+                        .py_1()
+                        .justify_between()
+                        .items_center()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(fg_col)
+                        .cursor_pointer()
+                        .bg(if git_sub_open {
+                            list_active
+                        } else {
+                            transparent_black()
+                        })
+                        .hover(move |s| s.bg(list_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(cm) = this.context_menu.as_mut() {
+                                    cm.git_submenu_open = !cm.git_submenu_open;
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child("Git")
+                        .child(
+                            div()
+                                .text_color(muted_col)
+                                .child(if git_sub_open { "▾" } else { "▸" }),
+                        )
+                        .into_any_element(),
+                );
+                if git_sub_open {
+                    let view_items: [(&'static str, &'static str, GitViewKind); 6] = [
+                        ("ctx-ws-g-chg", "  ↳ Local Changes & Commit", GitViewKind::Changes),
+                        ("ctx-ws-g-log", "  ↳ Log / Graph & Branches", GitViewKind::LogGraph),
+                        ("ctx-ws-g-rev", "  ↳ Agent Review & Baseline", GitViewKind::Review),
+                        ("ctx-ws-g-cf", "  ↳ Merge Conflicts", GitViewKind::Conflicts),
+                        ("ctx-ws-g-rb", "  ↳ Interactive Rebase", GitViewKind::InteractiveRebase),
+                        ("ctx-ws-g-tools", "  ↳ Stash / Shelf / Worktrees", GitViewKind::Tools),
+                    ];
+                    for (vid, vlabel, vkind) in view_items {
+                        add_item!(
+                            vid,
+                            vlabel.into(),
+                            false,
+                            Box::new(move |this, _, cx| {
+                                this.workbench.update(cx, |wb, cx| {
+                                    wb.open_git_view_tab(workspace_id, vkind, cx);
+                                });
+                            }),
+                        );
+                    }
+                    push_git_history_and_diff!(workspace_id, path, ws_none_rel, true, "ctx-ws");
+                    let op_items: [(&'static str, &'static str, GitQuickOp); 3] = [
+                        ("ctx-ws-g-fetch", "  ↳ Fetch", GitQuickOp::Fetch),
+                        ("ctx-ws-g-pull", "  ↳ Pull", GitQuickOp::Pull),
+                        ("ctx-ws-g-push", "  ↳ Push", GitQuickOp::Push),
+                    ];
+                    for (oid, olabel, okind) in op_items {
+                        add_item!(
+                            oid,
+                            olabel.into(),
+                            false,
+                            Box::new(move |this, _, cx| {
+                                this.workbench.update(cx, |wb, cx| {
+                                    wb.run_git_quick_op(workspace_id, okind, cx);
+                                });
+                            }),
+                        );
+                    }
+                }
                 let p_nf = path.clone();
                 let e_nf = env.clone();
                 add_item!(
@@ -1595,13 +1677,70 @@ impl ExplorerPanel {
                     }),
                 );
                 let sub_rel_opt = Some(rel_str);
-                push_git_history_and_diff!(
-                    workspace_id,
-                    workspace_root,
-                    sub_rel_opt,
-                    true,
-                    "ctx-sub"
+                actions.push(
+                    h_flex()
+                        .id("ctx-sub-git-toggle")
+                        .px_2()
+                        .py_1()
+                        .justify_between()
+                        .items_center()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(fg_col)
+                        .cursor_pointer()
+                        .bg(if git_sub_open {
+                            list_active
+                        } else {
+                            transparent_black()
+                        })
+                        .hover(move |s| s.bg(list_active))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(cm) = this.context_menu.as_mut() {
+                                    cm.git_submenu_open = !cm.git_submenu_open;
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child("Git")
+                        .child(
+                            div()
+                                .text_color(muted_col)
+                                .child(if git_sub_open { "▾" } else { "▸" }),
+                        )
+                        .into_any_element(),
                 );
+                if git_sub_open {
+                    push_git_history_and_diff!(
+                        workspace_id,
+                        workspace_root,
+                        sub_rel_opt,
+                        true,
+                        "ctx-sub"
+                    );
+                    add_item!(
+                        "ctx-sub-g-chg",
+                        "  ↳ Local Changes & Commit".into(),
+                        false,
+                        Box::new(move |this, _, cx| {
+                            this.workbench.update(cx, |wb, cx| {
+                                wb.open_git_view_tab(workspace_id, GitViewKind::Changes, cx);
+                            });
+                        }),
+                    );
+                    add_item!(
+                        "ctx-sub-g-log",
+                        "  ↳ Log / Graph & Branches".into(),
+                        false,
+                        Box::new(move |this, _, cx| {
+                            this.workbench.update(cx, |wb, cx| {
+                                wb.open_git_view_tab(workspace_id, GitViewKind::LogGraph, cx);
+                            });
+                        }),
+                    );
+                }
                 let p_ref = path.clone();
                 let e_ref = env.clone();
                 add_item!(
@@ -1751,6 +1890,16 @@ impl ExplorerPanel {
                     file_rel_opt,
                     false,
                     "ctx-file"
+                );
+                add_item!(
+                    "ctx-file-g-chg",
+                    "Git: Local Changes & Commit".into(),
+                    false,
+                    Box::new(move |this, _, cx| {
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.open_git_view_tab(workspace_id, GitViewKind::Changes, cx);
+                        });
+                    }),
                 );
 
                 actions.push(div().my(px(2.0)).h(px(1.0)).w_full().bg(border_col).into_any_element());

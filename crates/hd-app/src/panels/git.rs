@@ -267,6 +267,59 @@ impl GitPanel {
         cx.notify();
     }
 
+    pub fn select_sub_tab(&mut self, tab: GitSubTab, cx: &mut Context<Self>) {
+        self.sub_tab = tab;
+        match tab {
+            GitSubTab::Changes | GitSubTab::Conflicts => self.refresh_status_only(cx),
+            GitSubTab::LogGraph => {
+                if self.dirty_log || self.graph_rows.is_empty() {
+                    self.reload_log_from_start(cx);
+                }
+            }
+            GitSubTab::Review => self.refresh_review(cx),
+            GitSubTab::InteractiveRebase => {
+                if self.rebase_plan.is_empty() {
+                    self.load_rebase_plan(10, cx);
+                }
+            }
+            GitSubTab::Tools => self.refresh_tools(cx),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_fetch(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action(
+            "git.fetch",
+            |repo| {
+                repo.fetch(None)?;
+                Ok("Fetch completed".into())
+            },
+            cx,
+        );
+    }
+
+    pub fn trigger_pull(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action(
+            "git.pull",
+            |repo| {
+                repo.pull(false)?;
+                Ok("Pull completed".into())
+            },
+            cx,
+        );
+    }
+
+    pub fn trigger_push(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action(
+            "git.push",
+            |repo| {
+                repo.push(None)?;
+                Ok("Push completed".into())
+            },
+            cx,
+        );
+    }
+
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
         let _span = PerfSpan::ui("git.refresh_all");
         self.dirty_log = true;
@@ -306,11 +359,18 @@ impl GitPanel {
                 }
                 match res {
                     Ok(msg) => {
-                        this.banner = Some(msg);
+                        this.banner = Some(msg.clone());
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.set_status(msg, cx);
+                        });
                         this.refresh_all(cx);
                     }
                     Err(err) => {
-                        this.banner = Some(format!("{err}"));
+                        let msg = format!("{err}");
+                        this.banner = Some(msg.clone());
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.set_status(msg, cx);
+                        });
                         cx.notify();
                     }
                 }
