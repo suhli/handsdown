@@ -138,6 +138,9 @@ pub struct WorkbenchModel {
     pub active_terminals_count: usize,
     pub open_editors_count: usize,
     pub active_editor_path: Option<PathBuf>,
+    /// Last clicked directory (Workspace root, subdirectory, or parent directory of a clicked/active file)
+    /// used by the `Open in Terminal` shortcut (`Ctrl+Alt+T`).
+    pub selected_context_dir: Option<(PathBuf, WorkspaceEnv)>,
 }
 
 impl EventEmitter<WorkbenchEvent> for WorkbenchModel {}
@@ -204,6 +207,7 @@ impl WorkbenchModel {
             active_terminals_count: 0,
             open_editors_count: 0,
             active_editor_path: None,
+            selected_context_dir: None,
         }
     }
 
@@ -349,14 +353,47 @@ impl WorkbenchModel {
 
     pub fn open_file(&mut self, path: PathBuf, line: Option<usize>, cx: &mut Context<Self>) {
         let _span = PerfSpan::ui_with("workbench.open_file", path.display().to_string());
-        if let Some(ws_id) = self.registry.workspace_for_path(&path).map(|w| w.id) {
-            self.switch_workspace(ws_id, cx);
+        if let Some(ws) = self.registry.workspace_for_path(&path).cloned() {
+            self.switch_workspace(ws.id, cx);
+            if let Some(parent) = path.parent() {
+                self.selected_context_dir = Some((parent.to_path_buf(), ws.env));
+            }
+        } else if let Some(parent) = path.parent() {
+            let env = self
+                .active_workspace()
+                .map(|w| w.env.clone())
+                .unwrap_or(WorkspaceEnv::Local);
+            self.selected_context_dir = Some((parent.to_path_buf(), env));
         }
         if let Some(ws) = self.registry.active_mut() {
             ws.record_recent_file(path.clone());
         }
         self.save_registry_async(cx);
         cx.emit(WorkbenchEvent::OpenFile { path, line });
+    }
+
+    pub fn set_selected_context_dir(&mut self, dir: Option<(PathBuf, WorkspaceEnv)>) {
+        self.selected_context_dir = dir;
+    }
+
+    /// Opens a terminal at the last clicked workspace / directory / file's parent directory,
+    /// falling back to the focused workspace root & environment.
+    pub fn open_terminal_at_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some((dir, env)) = self.selected_context_dir.clone() {
+            let title = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| dir.display().to_string());
+            self.open_terminal_for(Some(dir), title, env, cx);
+            return;
+        }
+        if let Some(ws) = self.active_workspace().cloned() {
+            let cwd = ws.primary_root().cloned();
+            self.open_terminal_for(cwd, ws.name, ws.env, cx);
+        } else {
+            self.open_terminal_for(None, "Terminal".into(), WorkspaceEnv::Local, cx);
+        }
     }
 
     pub fn switch_workspace(&mut self, id: uuid::Uuid, cx: &mut Context<Self>) {
@@ -456,8 +493,11 @@ impl WorkbenchModel {
     ) {
         if self.active_editor_path != path {
             if let Some(ref p) = path {
-                if let Some(ws_id) = self.registry.workspace_for_path(p).map(|w| w.id) {
-                    self.switch_workspace(ws_id, cx);
+                if let Some(ws) = self.registry.workspace_for_path(p).cloned() {
+                    self.switch_workspace(ws.id, cx);
+                    if let Some(parent) = p.parent() {
+                        self.selected_context_dir = Some((parent.to_path_buf(), ws.env));
+                    }
                 }
             }
             self.active_editor_path = path;

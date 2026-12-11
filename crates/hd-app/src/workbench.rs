@@ -1,5 +1,5 @@
 use crate::actions::*;
-use crate::panels::editor::EditorPanel;
+use crate::panels::editor::{EditorPanel, RecentTabKind};
 use crate::panels::explorer::ExplorerPanel;
 use crate::panels::git::{GitPanel, GitSubTab};
 use crate::panels::search::SearchPanel;
@@ -24,6 +24,7 @@ use uuid::Uuid;
 pub enum ActiveOverlay {
     None,
     QuickOpen,
+    RecentTabs,
     CommandPalette,
     WorkspaceSwitcher,
 }
@@ -124,7 +125,7 @@ impl WorkbenchView {
             }
             _ => {}
         }));
-        subs.push(cx.subscribe_in(&overlay_input, window, |this, input, ev, _, cx| {
+        subs.push(cx.subscribe_in(&overlay_input, window, |this, input, ev, window, cx| {
             match ev {
                 InputEvent::Change => {
                     if this.overlay == ActiveOverlay::QuickOpen {
@@ -140,6 +141,21 @@ impl WorkbenchView {
                             this.active_main = MainViewTab::Editor;
                             this.workbench.update(cx, |wb, cx| {
                                 wb.open_file(first.abs_path, None, cx);
+                            });
+                        }
+                    } else if this.overlay == ActiveOverlay::RecentTabs {
+                        let q = input.read(cx).value().trim().to_lowercase();
+                        let entries = this.editor.read(cx).recent_tab_entries();
+                        let matched = entries.into_iter().find(|e| {
+                            q.is_empty()
+                                || e.title.to_lowercase().contains(&q)
+                                || e.subtitle.to_lowercase().contains(&q)
+                        });
+                        if let Some(entry) = matched {
+                            this.overlay = ActiveOverlay::None;
+                            this.active_main = MainViewTab::Editor;
+                            this.editor.update(cx, |ed, cx| {
+                                ed.activate_recent_tab(entry, window, cx);
                             });
                         }
                     }
@@ -238,6 +254,26 @@ impl WorkbenchView {
             quick_open_results: Vec::new(),
             _subscriptions: subs,
         }
+    }
+
+    fn pick_directory_workspaces(&mut self, group_id: Option<Uuid>, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add Directory Workspace(s)".into()),
+        });
+        let wb = self.workbench.clone();
+        cx.spawn(async move |_, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if !paths.is_empty() {
+                    let _ = wb.update(cx, |wb, cx| {
+                        wb.create_workspace_from_paths(paths, group_id, cx);
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn toggle_or_select_sidebar(&mut self, tab: LeftSidebarTab, cx: &mut Context<Self>) {
@@ -449,8 +485,10 @@ impl WorkbenchView {
                                     .child(
                                         Button::new(("grp-sub", row_key))
                                             .xsmall()
-                                            .ghost()
-                                            .label(if is_target { "[Target]" } else { "+Sub" })
+                                            .cursor_pointer()
+                                            .when(is_target, |b| b.primary())
+                                            .when(!is_target, |b| b.ghost())
+                                            .label(if is_target { "Target" } else { "+Sub" })
                                             .tooltip("Select this Group as parent for creating a Sub-Group or Workspace")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if this.selected_parent_group == Some(gid) {
@@ -639,12 +677,117 @@ impl WorkbenchView {
                         .child(div().text_xs().child(item.rel_path.clone()))
                 }))
                 .into_any_element(),
+            ActiveOverlay::RecentTabs => {
+                let entries = self.editor.read(cx).recent_tab_entries();
+                let filtered: Vec<_> = entries
+                    .into_iter()
+                    .filter(|e| {
+                        query.is_empty()
+                            || e.title.to_lowercase().contains(&query)
+                            || e.subtitle.to_lowercase().contains(&query)
+                    })
+                    .collect();
+                let info_col = cx.theme().info;
+                let primary_col = cx.theme().primary;
+                let sec_col = cx.theme().secondary;
+
+                if filtered.is_empty() {
+                    div()
+                        .py_4()
+                        .px_2()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child("No recent tabs yet. Open a file, Git Diff, Blame, or History tab first.")
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .max_h(px(360.0))
+                        .id("recent-tabs-list")
+                        .overflow_y_scroll()
+                        .gap(px(2.0))
+                        .children(filtered.into_iter().enumerate().map(|(ix, entry)| {
+                            let icon = match entry.kind {
+                                RecentTabKind::File => IconName::FileCode,
+                                RecentTabKind::Diff => IconName::GitCompare,
+                                RecentTabKind::GitHistory
+                                | RecentTabKind::GitBlame
+                                | RecentTabKind::LineHistory
+                                | RecentTabKind::GitWorkbench => IconName::GitBranch,
+                            };
+                            let icon_col = match entry.kind {
+                                RecentTabKind::File => primary_col,
+                                _ => info_col,
+                            };
+                            let title = entry.title.clone();
+                            let subtitle = entry.subtitle.clone();
+                            let is_open = entry.is_open;
+                            h_flex()
+                                .id(("recent-tab-item", ix))
+                                .px_2()
+                                .py(px(6.0))
+                                .gap_2()
+                                .rounded_md()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .when(ix == 0, |d| d.bg(list_active.opacity(0.65)))
+                                .hover(move |s| s.bg(list_active))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.overlay = ActiveOverlay::None;
+                                    this.active_main = MainViewTab::Editor;
+                                    this.editor.update(cx, |ed, cx| {
+                                        ed.activate_recent_tab(entry.clone(), window, cx);
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(Icon::new(icon).xsmall().text_color(icon_col))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .truncate()
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(muted_fg)
+                                                .truncate()
+                                                .child(subtitle),
+                                        ),
+                                )
+                                .child(crate::ui::pill_badge(
+                                    if is_open { "Open" } else { "Closed" },
+                                    if is_open { primary_col } else { muted_fg },
+                                    if is_open {
+                                        primary_col.opacity(0.14)
+                                    } else {
+                                        sec_col
+                                    },
+                                ))
+                        }))
+                        .into_any_element()
+                }
+            }
             ActiveOverlay::CommandPalette => {
                 let commands: Vec<(&'static str, &'static str)> = vec![
                     ("Quick Open File", "Ctrl+P"),
+                    ("Recent Tabs (Files, Diff & Git Views)", "Ctrl+E"),
+                    ("Add Directory Workspace (Folder Picker)", "Ctrl+O"),
+                    ("Open in Terminal (Selected Dir / Workspace)", "Ctrl+Alt+T"),
                     ("Global Search (ripgrep)", "Ctrl+Shift+F"),
                     ("Save Active File", "Ctrl+S"),
                     ("Format Active Document", "Shift+Alt+F"),
+                    ("Close Other Tabs", "Ctrl+Shift+W"),
+                    ("Close Tabs to the Left", "Ctrl+Alt+Left"),
+                    ("Close Tabs to the Right", "Ctrl+Alt+Right"),
+                    ("Close All Tabs", "Ctrl+Alt+K"),
                     ("Toggle Bottom Terminal Dock", "Ctrl+`"),
                     ("New Terminal Tab", ""),
                     ("Clear Terminal Buffer & Snapshot", "Ctrl+Shift+K"),
@@ -671,7 +814,8 @@ impl WorkbenchView {
                                 h_flex()
                                     .id(("cp-item", ix))
                                     .px_2()
-                                    .py_1()
+                                    .py(px(5.0))
+                                    .rounded_md()
                                     .justify_between()
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(list_active))
@@ -680,6 +824,18 @@ impl WorkbenchView {
                                         match label {
                                             "Quick Open File" => {
                                                 this.open_overlay(ActiveOverlay::QuickOpen, window, cx)
+                                            }
+                                            "Recent Tabs (Files, Diff & Git Views)" => {
+                                                this.open_overlay(ActiveOverlay::RecentTabs, window, cx)
+                                            }
+                                            "Add Directory Workspace (Folder Picker)" => {
+                                                this.pick_directory_workspaces(None, cx);
+                                            }
+                                            "Open in Terminal (Selected Dir / Workspace)" => {
+                                                this.terminal_open = true;
+                                                this.workbench.update(cx, |wb, cx| {
+                                                    wb.open_terminal_at_selected(cx);
+                                                });
                                             }
                                             "Global Search (ripgrep)" => {
                                                 this.active_sidebar = LeftSidebarTab::Search;
@@ -690,6 +846,18 @@ impl WorkbenchView {
                                             }
                                             "Format Active Document" => {
                                                 this.editor.update(cx, |e, cx| e.format_active(window, cx))
+                                            }
+                                            "Close Other Tabs" => {
+                                                this.editor.update(cx, |e, cx| e.close_other_tabs(cx))
+                                            }
+                                            "Close Tabs to the Left" => {
+                                                this.editor.update(cx, |e, cx| e.close_tabs_to_left(cx))
+                                            }
+                                            "Close Tabs to the Right" => {
+                                                this.editor.update(cx, |e, cx| e.close_tabs_to_right(cx))
+                                            }
+                                            "Close All Tabs" => {
+                                                this.editor.update(cx, |e, cx| e.close_all_tabs(cx))
                                             }
                                             "Toggle Bottom Terminal Dock" => {
                                                 this.terminal_open = !this.terminal_open;
@@ -907,6 +1075,10 @@ impl WorkbenchView {
 
         let (header, header_icon) = match self.overlay {
             ActiveOverlay::QuickOpen => ("Quick Open File", IconName::File),
+            ActiveOverlay::RecentTabs => (
+                "Recent Tabs — Files, Diff & Git Views (Enter to switch/reopen)",
+                IconName::ListTree,
+            ),
             ActiveOverlay::CommandPalette => ("Command Palette", IconName::Command),
             ActiveOverlay::WorkspaceSwitcher => (
                 "Workspaces & Groups — filter or create",
@@ -1019,6 +1191,21 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &QuickOpen, window, cx| {
                 this.open_overlay(ActiveOverlay::QuickOpen, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &RecentTabs, window, cx| {
+                this.open_overlay(ActiveOverlay::RecentTabs, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AddWorkspace, _, cx| {
+                this.pick_directory_workspaces(None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenInTerminal, window, cx| {
+                this.terminal_open = true;
+                this.workbench.update(cx, |wb, cx| {
+                    wb.open_terminal_at_selected(cx);
+                });
+                let fh = this.terminal.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &CommandPalette, window, cx| {
                 this.open_overlay(ActiveOverlay::CommandPalette, window, cx);
             }))
@@ -1069,6 +1256,18 @@ impl Render for WorkbenchView {
                 } else {
                     this.editor.update(cx, |e, cx| e.close_active_tab(cx));
                 }
+            }))
+            .on_action(cx.listener(|this, _: &CloseOtherTabs, _, cx| {
+                this.editor.update(cx, |e, cx| e.close_other_tabs(cx));
+            }))
+            .on_action(cx.listener(|this, _: &CloseTabsToLeft, _, cx| {
+                this.editor.update(cx, |e, cx| e.close_tabs_to_left(cx));
+            }))
+            .on_action(cx.listener(|this, _: &CloseTabsToRight, _, cx| {
+                this.editor.update(cx, |e, cx| e.close_tabs_to_right(cx));
+            }))
+            .on_action(cx.listener(|this, _: &CloseAllTabs, _, cx| {
+                this.editor.update(cx, |e, cx| e.close_all_tabs(cx));
             }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 if this.terminal_open && this.terminal.read(cx).is_focused(window) {

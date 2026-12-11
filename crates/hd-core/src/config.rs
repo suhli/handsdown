@@ -356,6 +356,24 @@ pub fn default_keybindings() -> Vec<KeybindingRule> {
             description: "Quick Open File".into(),
         },
         KeybindingRule {
+            action: "workbench.recent_tabs".into(),
+            keystroke: "ctrl-e".into(),
+            context: KeyContext::Global,
+            description: "Recent Tabs (Files, Diff & Git Views)".into(),
+        },
+        KeybindingRule {
+            action: "workbench.add_workspace".into(),
+            keystroke: "ctrl-o".into(),
+            context: KeyContext::Global,
+            description: "Add Directory Workspace (Folder Picker)".into(),
+        },
+        KeybindingRule {
+            action: "workbench.open_in_terminal".into(),
+            keystroke: "ctrl-alt-t".into(),
+            context: KeyContext::Global,
+            description: "Open in Terminal (Selected Workspace / Dir / File's Folder)".into(),
+        },
+        KeybindingRule {
             action: "workbench.global_search".into(),
             keystroke: "ctrl-shift-f".into(),
             context: KeyContext::Global,
@@ -403,6 +421,30 @@ pub fn default_keybindings() -> Vec<KeybindingRule> {
             keystroke: "ctrl-w".into(),
             context: KeyContext::Editor,
             description: "Close Active Tab".into(),
+        },
+        KeybindingRule {
+            action: "editor.close_other_tabs".into(),
+            keystroke: "ctrl-shift-w".into(),
+            context: KeyContext::Editor,
+            description: "Close Other Tabs".into(),
+        },
+        KeybindingRule {
+            action: "editor.close_tabs_left".into(),
+            keystroke: "ctrl-alt-left".into(),
+            context: KeyContext::Editor,
+            description: "Close Tabs to the Left".into(),
+        },
+        KeybindingRule {
+            action: "editor.close_tabs_right".into(),
+            keystroke: "ctrl-alt-right".into(),
+            context: KeyContext::Editor,
+            description: "Close Tabs to the Right".into(),
+        },
+        KeybindingRule {
+            action: "editor.close_all_tabs".into(),
+            keystroke: "ctrl-alt-k".into(),
+            context: KeyContext::Editor,
+            description: "Close All Tabs".into(),
         },
         KeybindingRule {
             action: "editor.new_tab".into(),

@@ -9,6 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hd_git::{GitRepo, RepoStatus, StashEntry};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 enum PendingScDestructive {
@@ -38,6 +39,8 @@ pub struct SourceControlPanel {
     pending_confirm: Option<PendingScDestructive>,
     banner: Option<String>,
     loading: bool,
+    show_sync_badge: bool,
+    last_refresh_finished: Option<Instant>,
     generation: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -66,11 +69,18 @@ impl SourceControlPanel {
                 this.on_workspace_changed(cx);
             }
             WorkbenchEvent::GitRefreshRequested => {
-                this.refresh(cx);
+                this.refresh_with_mode(true, cx);
             }
             WorkbenchEvent::FsChanged(batch) => {
                 if batch.git_state_changed || !batch.modified_paths.is_empty() {
-                    this.refresh(cx);
+                    if !this.loading {
+                        let cooling_down = this
+                            .last_refresh_finished
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+                        if !cooling_down {
+                            this.refresh_with_mode(false, cx);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -106,6 +116,8 @@ impl SourceControlPanel {
             pending_confirm: None,
             banner: None,
             loading: false,
+            show_sync_badge: false,
+            last_refresh_finished: None,
             generation: 0,
             _subscriptions: subs,
         }
@@ -136,18 +148,24 @@ impl SourceControlPanel {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_with_mode(false, cx);
+    }
+
+    pub fn refresh_with_mode(&mut self, show_badge: bool, cx: &mut Context<Self>) {
         let Some(repo) = self.repo(cx) else {
             self.is_valid_repo = false;
             self.repo_root = None;
             self.status = RepoStatus::default();
             self.stashes.clear();
             self.loading = false;
+            self.show_sync_badge = false;
             cx.notify();
             return;
         };
         let root = repo.root().to_path_buf();
         let epoch = self.generation;
         self.loading = true;
+        self.show_sync_badge = show_badge || !self.is_valid_repo;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -169,6 +187,8 @@ impl SourceControlPanel {
                     return;
                 }
                 this.loading = false;
+                this.show_sync_badge = false;
+                this.last_refresh_finished = Some(Instant::now());
                 match res {
                     Ok(Some((root, st, stashes))) => {
                         this.is_valid_repo = true;
@@ -514,7 +534,7 @@ impl Render for SourceControlPanel {
                             "Refresh Status & Stashes",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh(cx);
+                            this.refresh_with_mode(true, cx);
                         })),
                     )
                     .when(self.is_valid_repo, |h| {
@@ -655,7 +675,7 @@ impl Render for SourceControlPanel {
                                 .child(Icon::new(IconName::Folder).xsmall().text_color(muted))
                                 .child(div().text_xs().text_color(muted).truncate().child(repo_name)),
                         )
-                        .when(self.loading, |h| {
+                        .when(self.show_sync_badge, |h| {
                             h.child(div().text_xs().text_color(muted).child("Syncing…"))
                         }),
                 )
@@ -697,9 +717,10 @@ impl Render for SourceControlPanel {
                             .child(
                                 Button::new("sc-amend")
                                     .xsmall()
-                                    .ghost()
                                     .cursor_pointer()
-                                    .label(if self.amend { "[Amend]" } else { "Amend" })
+                                    .when(self.amend, |b| b.primary())
+                                    .when(!self.amend, |b| b.outline())
+                                    .label("Amend")
                                     .tooltip("Toggle --amend on next commit")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.amend = !this.amend;
@@ -1277,13 +1298,10 @@ impl Render for SourceControlPanel {
                                             .child(
                                                 Button::new("sc-stash-u")
                                                     .xsmall()
-                                                    .ghost()
                                                     .cursor_pointer()
-                                                    .label(if self.include_untracked_stash {
-                                                        "[+u]"
-                                                    } else {
-                                                        "[-u]"
-                                                    })
+                                                    .when(self.include_untracked_stash, |b| b.primary())
+                                                    .when(!self.include_untracked_stash, |b| b.outline())
+                                                    .label("+Untracked")
                                                     .tooltip(if self.include_untracked_stash {
                                                         "Including untracked files when stashing (click to disable)"
                                                     } else {

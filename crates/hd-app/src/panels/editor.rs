@@ -77,11 +77,51 @@ enum EditorCtxEntry {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecentTabKind {
+    File,
+    Diff,
+    GitHistory,
+    GitBlame,
+    LineHistory,
+    GitWorkbench,
+}
+
+#[derive(Debug, Clone)]
+pub enum RecentTabSpec {
+    File(PathBuf),
+    Diff(DiffTabRequest),
+    GitHistory(GitHistoryTabRequest),
+    GitBlame(GitBlameTabRequest),
+    LineHistory(LineHistoryTabRequest),
+    GitWorkbench,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecentTabEntry {
+    pub key: PathBuf,
+    pub title: String,
+    pub subtitle: String,
+    pub kind: RecentTabKind,
+    pub is_open: bool,
+    pub reopen: Option<RecentTabSpec>,
+}
+
+#[derive(Debug, Clone)]
+struct RecentClosedTab {
+    key: PathBuf,
+    title: String,
+    subtitle: String,
+    kind: RecentTabKind,
+    reopen: RecentTabSpec,
+}
+
 pub struct OpenTab {
     pub path: PathBuf,
     pub title: String,
     pub is_untitled: bool,
     pub body: TabBody,
+    pub reopen: Option<RecentTabSpec>,
 }
 
 pub struct EditorPanel {
@@ -89,6 +129,8 @@ pub struct EditorPanel {
     focus_handle: FocusHandle,
     tabs: Vec<OpenTab>,
     active_index: Option<usize>,
+    tab_mru: Vec<PathBuf>,
+    recent_closed: Vec<RecentClosedTab>,
     closed_history: Vec<PathBuf>,
     untitled_seq: usize,
     goto_input: Entity<InputState>,
@@ -250,6 +292,8 @@ impl EditorPanel {
             focus_handle,
             tabs: Vec::new(),
             active_index: None,
+            tab_mru: Vec::new(),
+            recent_closed: Vec::new(),
             closed_history: Vec::new(),
             untitled_seq: 0,
             goto_input,
@@ -350,6 +394,7 @@ impl EditorPanel {
                 title,
                 is_untitled: true,
                 body: TabBody::GitWorkbench(git),
+                reopen: Some(RecentTabSpec::GitWorkbench),
             });
             self.active_index = Some(self.tabs.len() - 1);
         }
@@ -371,6 +416,7 @@ impl EditorPanel {
             return;
         }
         let title = request.tab_title();
+        let reopen_req = request.clone();
         let wb = self.workbench.clone();
         let view = cx.new(|cx| DiffTabView::new(wb, request, cx));
         self.tabs.push(OpenTab {
@@ -378,6 +424,7 @@ impl EditorPanel {
             title,
             is_untitled: true,
             body: TabBody::Diff(view),
+            reopen: Some(RecentTabSpec::Diff(reopen_req)),
         });
         self.active_index = Some(self.tabs.len() - 1);
         self.status_notice = None;
@@ -393,11 +440,13 @@ impl EditorPanel {
     ) {
         let key = request.tab_key();
         let title = request.tab_title();
+        let reopen_req = request.clone();
         let wb = self.workbench.clone();
         let view = cx.new(|cx| GitHistoryTabView::new(wb, request, cx));
         if let Some(existing_ix) = self.tabs.iter().position(|t| t.path == key) {
             self.tabs[existing_ix].title = title;
             self.tabs[existing_ix].body = TabBody::GitHistory(view);
+            self.tabs[existing_ix].reopen = Some(RecentTabSpec::GitHistory(reopen_req));
             self.active_index = Some(existing_ix);
         } else {
             self.tabs.push(OpenTab {
@@ -405,6 +454,7 @@ impl EditorPanel {
                 title,
                 is_untitled: true,
                 body: TabBody::GitHistory(view),
+                reopen: Some(RecentTabSpec::GitHistory(reopen_req)),
             });
             self.active_index = Some(self.tabs.len() - 1);
         }
@@ -432,6 +482,7 @@ impl EditorPanel {
             return;
         }
         let title = request.tab_title();
+        let reopen_req = request.clone();
         let wb = self.workbench.clone();
         let view = cx.new(|cx| GitBlameTabView::new(wb, request, cx));
         self.tabs.push(OpenTab {
@@ -439,6 +490,7 @@ impl EditorPanel {
             title,
             is_untitled: true,
             body: TabBody::GitBlame(view),
+            reopen: Some(RecentTabSpec::GitBlame(reopen_req)),
         });
         self.active_index = Some(self.tabs.len() - 1);
         self.status_notice = None;
@@ -463,6 +515,7 @@ impl EditorPanel {
             return;
         }
         let title = request.tab_title();
+        let reopen_req = request.clone();
         let wb = self.workbench.clone();
         let view = cx.new(|cx| LineHistoryTabView::new(wb, request, cx));
         self.tabs.push(OpenTab {
@@ -470,6 +523,7 @@ impl EditorPanel {
             title,
             is_untitled: true,
             body: TabBody::LineHistory(view),
+            reopen: Some(RecentTabSpec::LineHistory(reopen_req)),
         });
         self.active_index = Some(self.tabs.len() - 1);
         self.status_notice = None;
@@ -610,6 +664,7 @@ impl EditorPanel {
                 Ok(mut reader) => {
                     let start = line.unwrap_or(1).saturating_sub(1);
                     let visible = reader.read_lines_window(start, 80, 4096).unwrap_or_default();
+                    let reopen_path = path.clone();
                     self.tabs.push(OpenTab {
                         path,
                         title,
@@ -621,6 +676,7 @@ impl EditorPanel {
                             tail_follow: false,
                             search_matches: Vec::new(),
                         },
+                        reopen: Some(RecentTabSpec::File(reopen_path)),
                     });
                     self.active_index = Some(self.tabs.len() - 1);
                     self.sync_open_count(cx);
@@ -638,6 +694,7 @@ impl EditorPanel {
         match load_document(&path) {
             Ok(doc) => {
                 if doc.meta.is_binary {
+                    let reopen_path = path.clone();
                     self.tabs.push(OpenTab {
                         path,
                         title,
@@ -645,6 +702,7 @@ impl EditorPanel {
                         body: TabBody::Binary {
                             size_bytes: doc.fingerprint.len,
                         },
+                        reopen: Some(RecentTabSpec::File(reopen_path)),
                     });
                 } else {
                     let language = detect_language_from_path(&path).to_string();
@@ -677,6 +735,7 @@ impl EditorPanel {
                     });
                     self._subscriptions.push(sub);
 
+                    let reopen_path = path.clone();
                     self.tabs.push(OpenTab {
                         path,
                         title,
@@ -689,6 +748,7 @@ impl EditorPanel {
                             dirty: false,
                             external_conflict: false,
                         },
+                        reopen: Some(RecentTabSpec::File(reopen_path)),
                     });
                 }
                 self.active_index = Some(self.tabs.len() - 1);
@@ -756,6 +816,7 @@ impl EditorPanel {
                 dirty: false,
                 external_conflict: false,
             },
+            reopen: None,
         });
         self.active_index = Some(self.tabs.len() - 1);
         self.status_notice = None;
@@ -770,11 +831,232 @@ impl EditorPanel {
         }
     }
 
+    pub fn close_other_tabs(&mut self, cx: &mut Context<Self>) {
+        let Some(keep_ix) = self.active_index else {
+            return;
+        };
+        if keep_ix >= self.tabs.len() || self.tabs.len() <= 1 {
+            return;
+        }
+        let mut kept = None;
+        let all: Vec<OpenTab> = self.tabs.drain(..).collect();
+        for (i, tab) in all.into_iter().enumerate() {
+            if i == keep_ix {
+                kept = Some(tab);
+            } else {
+                self.record_closed_tab(&tab);
+            }
+        }
+        if let Some(t) = kept {
+            self.tabs.push(t);
+            self.active_index = Some(0);
+        } else {
+            self.active_index = None;
+        }
+        self.sync_open_count(cx);
+        cx.notify();
+    }
+
+    pub fn close_tabs_to_left(&mut self, cx: &mut Context<Self>) {
+        let Some(cur) = self.active_index else {
+            return;
+        };
+        if cur == 0 || cur >= self.tabs.len() {
+            return;
+        }
+        let closed: Vec<OpenTab> = self.tabs.drain(0..cur).collect();
+        for tab in closed {
+            self.record_closed_tab(&tab);
+        }
+        self.active_index = Some(0);
+        self.sync_open_count(cx);
+        cx.notify();
+    }
+
+    pub fn close_tabs_to_right(&mut self, cx: &mut Context<Self>) {
+        let Some(cur) = self.active_index else {
+            return;
+        };
+        if cur + 1 >= self.tabs.len() {
+            return;
+        }
+        let closed: Vec<OpenTab> = self.tabs.drain((cur + 1)..).collect();
+        for tab in closed {
+            self.record_closed_tab(&tab);
+        }
+        self.sync_open_count(cx);
+        cx.notify();
+    }
+
+    pub fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let closed: Vec<OpenTab> = self.tabs.drain(..).collect();
+        for tab in closed {
+            self.record_closed_tab(&tab);
+        }
+        self.active_index = None;
+        self.sync_open_count(cx);
+        cx.notify();
+    }
+
     pub fn reopen_last_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(last) = self.recent_closed.pop() {
+            self.reopen_tab_spec(last.reopen, window, cx);
+            return;
+        }
         if let Some(path) = self.closed_history.pop() {
             if path.exists() {
                 self.open_path(path, None, window, cx);
             }
+        }
+    }
+
+    fn tab_kind(tab: &OpenTab) -> RecentTabKind {
+        match &tab.body {
+            TabBody::Code { .. } | TabBody::LargeFile { .. } | TabBody::Binary { .. } => {
+                RecentTabKind::File
+            }
+            TabBody::Diff(_) => RecentTabKind::Diff,
+            TabBody::GitHistory(_) => RecentTabKind::GitHistory,
+            TabBody::GitBlame(_) => RecentTabKind::GitBlame,
+            TabBody::LineHistory(_) => RecentTabKind::LineHistory,
+            TabBody::GitWorkbench(_) => RecentTabKind::GitWorkbench,
+        }
+    }
+
+    fn tab_subtitle(tab: &OpenTab) -> String {
+        match &tab.body {
+            TabBody::Code { .. } | TabBody::LargeFile { .. } | TabBody::Binary { .. } => {
+                if tab.is_untitled {
+                    "Untitled".into()
+                } else {
+                    tab.path
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                }
+            }
+            TabBody::Diff(_) => "Git Diff".into(),
+            TabBody::GitHistory(_) => "Git History".into(),
+            TabBody::GitBlame(_) => "Git Blame".into(),
+            TabBody::LineHistory(_) => "Selection History".into(),
+            TabBody::GitWorkbench(_) => "Git Workbench".into(),
+        }
+    }
+
+    fn record_closed_tab(&mut self, tab: &OpenTab) {
+        if !tab.is_untitled {
+            self.closed_history.push(tab.path.clone());
+            if self.closed_history.len() > 25 {
+                self.closed_history.remove(0);
+            }
+        }
+        if let Some(reopen) = tab.reopen.clone() {
+            self.recent_closed.retain(|r| r.key != tab.path);
+            self.recent_closed.push(RecentClosedTab {
+                key: tab.path.clone(),
+                title: tab.title.clone(),
+                subtitle: Self::tab_subtitle(tab),
+                kind: Self::tab_kind(tab),
+                reopen,
+            });
+            if self.recent_closed.len() > 30 {
+                self.recent_closed.remove(0);
+            }
+        }
+    }
+
+    fn reopen_tab_spec(
+        &mut self,
+        spec: RecentTabSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match spec {
+            RecentTabSpec::File(path) => {
+                if path.exists() {
+                    self.open_path(path, None, window, cx);
+                }
+            }
+            RecentTabSpec::Diff(req) => self.open_diff_tab(req, cx),
+            RecentTabSpec::GitHistory(req) => self.open_git_history_tab(req, cx),
+            RecentTabSpec::GitBlame(req) => self.open_git_blame_tab(req, cx),
+            RecentTabSpec::LineHistory(req) => self.open_line_history_tab(req, cx),
+            RecentTabSpec::GitWorkbench => {
+                self.workbench.update(cx, |wb, cx| {
+                    if let Some(ws_id) = wb.registry.active_workspace_id {
+                        wb.open_git_view_tab(ws_id, GitViewKind::Changes, cx);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Returns MRU-ordered recent tabs (open tabs — with previous tab first for IDEA-style
+    /// `Ctrl+E` + `Enter` instant switching — followed by recently closed files/diff/git tabs).
+    pub fn recent_tab_entries(&self) -> Vec<RecentTabEntry> {
+        let mut open_ordered: Vec<&OpenTab> = Vec::with_capacity(self.tabs.len());
+        for key in &self.tab_mru {
+            if let Some(tab) = self.tabs.iter().find(|t| &t.path == key) {
+                open_ordered.push(tab);
+            }
+        }
+        for tab in &self.tabs {
+            if !open_ordered.iter().any(|t| t.path == tab.path) {
+                open_ordered.push(tab);
+            }
+        }
+        // IDEA ergonomics: if 2+ tabs are open, place the previously active tab at index 0
+        // so pressing Ctrl+E then Enter immediately flips back to the previous tab!
+        if open_ordered.len() >= 2 {
+            open_ordered.swap(0, 1);
+        }
+
+        let mut out: Vec<RecentTabEntry> = open_ordered
+            .into_iter()
+            .map(|t| RecentTabEntry {
+                key: t.path.clone(),
+                title: t.title.clone(),
+                subtitle: Self::tab_subtitle(t),
+                kind: Self::tab_kind(t),
+                is_open: true,
+                reopen: t.reopen.clone(),
+            })
+            .collect();
+
+        for closed in self.recent_closed.iter().rev() {
+            if out.iter().any(|e| e.key == closed.key) {
+                continue;
+            }
+            out.push(RecentTabEntry {
+                key: closed.key.clone(),
+                title: closed.title.clone(),
+                subtitle: closed.subtitle.clone(),
+                kind: closed.kind,
+                is_open: false,
+                reopen: Some(closed.reopen.clone()),
+            });
+        }
+        out
+    }
+
+    pub fn activate_recent_tab(
+        &mut self,
+        entry: RecentTabEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self.tabs.iter().position(|t| t.path == entry.key) {
+            self.active_index = Some(ix);
+            self.sync_open_count(cx);
+            cx.notify();
+            return;
+        }
+        if let Some(spec) = entry.reopen {
+            self.recent_closed.retain(|r| r.key != entry.key);
+            self.reopen_tab_spec(spec, window, cx);
         }
     }
 
@@ -1133,12 +1415,7 @@ impl EditorPanel {
             return;
         }
         let removed = self.tabs.remove(ix);
-        if !removed.is_untitled {
-            self.closed_history.push(removed.path);
-            if self.closed_history.len() > 20 {
-                self.closed_history.remove(0);
-            }
-        }
+        self.record_closed_tab(&removed);
         if self.tabs.is_empty() {
             self.active_index = None;
         } else if let Some(active) = self.active_index {
@@ -1629,8 +1906,18 @@ impl EditorPanel {
         )
     }
 
-    fn sync_open_count(&self, cx: &mut Context<Self>) {
+    fn sync_open_count(&mut self, cx: &mut Context<Self>) {
         let count = self.tabs.len();
+        if let Some(active_tab) = self.active_index.and_then(|ix| self.tabs.get(ix)) {
+            let key = active_tab.path.clone();
+            self.tab_mru.retain(|k| k != &key);
+            self.tab_mru.insert(0, key);
+            if self.tab_mru.len() > 64 {
+                self.tab_mru.truncate(64);
+            }
+        }
+        self.tab_mru
+            .retain(|k| self.tabs.iter().any(|t| &t.path == k));
         let active_path = self
             .active_index
             .and_then(|ix| self.tabs.get(ix))
@@ -1998,10 +2285,12 @@ impl Render for EditorPanel {
                                     .children(
                                         [
                                             ("Quick Open File", "ctrl-p"),
+                                            ("Recent Tabs (Files & Git Views)", "ctrl-e"),
+                                            ("Add Directory Workspace", "ctrl-o"),
+                                            ("Open in Terminal (Selected Dir)", "ctrl-alt-t"),
                                             ("Global Search", "ctrl-shift-f"),
                                             ("Command Palette", "ctrl-shift-p"),
                                             ("Toggle Terminal", "ctrl-`"),
-                                            ("Switch Workspace", "ctrl-alt-w"),
                                         ]
                                         .into_iter()
                                         .map(|(label, ks)| {

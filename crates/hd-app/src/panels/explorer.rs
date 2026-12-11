@@ -333,6 +333,12 @@ impl ExplorerPanel {
         });
     }
 
+    fn set_context_dir(&mut self, dir: Option<(PathBuf, WorkspaceEnv)>, cx: &mut Context<Self>) {
+        self.workbench.update(cx, |wb, _| {
+            wb.set_selected_context_dir(dir);
+        });
+    }
+
     /// Focuses a Directory Workspace and toggles expand/collapse.
     /// When clicking the workspace title row (`always_toggle == false`) on an unfocused
     /// already-expanded workspace, focuses it without collapsing its tree.
@@ -347,6 +353,7 @@ impl ExplorerPanel {
         let _span = PerfSpan::ui_with("explorer.toggle_workspace", root.display().to_string());
         let was_active = self.workbench.read(cx).registry.active_workspace_id == Some(ws_id);
         self.focus_workspace(ws_id, cx);
+        self.set_context_dir(Some((root.clone(), env.clone())), cx);
         if !always_toggle && !was_active && self.expanded_workspaces.contains(&ws_id) {
             cx.notify();
             return;
@@ -873,6 +880,7 @@ impl ExplorerPanel {
                                     this.context_menu = None;
                                     this.workbench.update(cx, |wb, cx| {
                                         wb.switch_workspace(ws_id, cx);
+                                        wb.set_selected_context_dir(None);
                                         wb.open_terminal_for(
                                             None,
                                             ws_name_click.clone(),
@@ -885,6 +893,7 @@ impl ExplorerPanel {
                                     MouseButton::Right,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                         this.focus_workspace(ws_id, cx);
+                                        this.set_context_dir(None, cx);
                                         this.context_menu = Some(ContextMenuState {
                                             position: ev.position,
                                             target: ContextTarget::TerminalWorkspace {
@@ -996,6 +1005,10 @@ impl ExplorerPanel {
                                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                             let _span = PerfSpan::ui("explorer.open_context_menu.dir_ws");
                                             this.focus_workspace(ws_id, cx);
+                                            this.set_context_dir(
+                                                Some((root_ctx.clone(), env_ctx.clone())),
+                                                cx,
+                                            );
                                             this.context_menu = Some(ContextMenuState {
                                                 position: ev.position,
                                                 target: ContextTarget::DirectoryWorkspace {
@@ -1103,6 +1116,15 @@ impl ExplorerPanel {
                                         this.context_menu = None;
                                         this.selected_path = Some(p_click.clone());
                                         this.focus_workspace(ws_id, cx);
+                                        let target_dir = if is_dir {
+                                            Some(p_click.clone())
+                                        } else {
+                                            p_click.parent().map(|p| p.to_path_buf())
+                                        };
+                                        this.set_context_dir(
+                                            target_dir.map(|d| (d, env_f.clone())),
+                                            cx,
+                                        );
                                         if is_dir {
                                             this.toggle_dir(p_click.clone(), &env_f, cx);
                                         } else {
@@ -1117,6 +1139,15 @@ impl ExplorerPanel {
                                             let _span = PerfSpan::ui("explorer.open_context_menu.entry");
                                             this.selected_path = Some(p_ctx.clone());
                                             this.focus_workspace(ws_id, cx);
+                                            let target_dir = if is_dir {
+                                                Some(p_ctx.clone())
+                                            } else {
+                                                p_ctx.parent().map(|p| p.to_path_buf())
+                                            };
+                                            this.set_context_dir(
+                                                target_dir.map(|d| (d, env_f_ctx.clone())),
+                                                cx,
+                                            );
                                             let target = if is_dir {
                                                 ContextTarget::SubFolder {
                                                     workspace_id: ws_id,

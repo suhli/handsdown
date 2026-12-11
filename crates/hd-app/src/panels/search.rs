@@ -602,7 +602,10 @@ impl Render for SearchPanel {
                                 Button::new("srch-case")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.case_sensitive { "[Aa]" } else { "Aa" })
+                                    .when(self.case_sensitive, |b| b.primary())
+                                    .when(!self.case_sensitive, |b| b.outline())
+                                    .label("Aa")
+                                    .tooltip("Match Case")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.case_sensitive = !this.case_sensitive;
                                         this.run_search(cx);
@@ -612,7 +615,10 @@ impl Render for SearchPanel {
                                 Button::new("srch-word")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.whole_word { "[\\b]" } else { "\\b" })
+                                    .when(self.whole_word, |b| b.primary())
+                                    .when(!self.whole_word, |b| b.outline())
+                                    .label("\\b")
+                                    .tooltip("Match Whole Word")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.whole_word = !this.whole_word;
                                         this.run_search(cx);
@@ -622,7 +628,10 @@ impl Render for SearchPanel {
                                 Button::new("srch-regex")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.is_regex { "[.*]" } else { ".*" })
+                                    .when(self.is_regex, |b| b.primary())
+                                    .when(!self.is_regex, |b| b.outline())
+                                    .label(".*")
+                                    .tooltip("Use Regular Expression")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.is_regex = !this.is_regex;
                                         this.run_search(cx);
@@ -631,8 +640,9 @@ impl Render for SearchPanel {
                             .child(
                                 Button::new("srch-repl-toggle")
                                     .xsmall()
-                                    .ghost()
                                     .cursor_pointer()
+                                    .when(self.show_replace, |b| b.primary())
+                                    .when(!self.show_replace, |b| b.outline())
                                     .label("Replace")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_replace = !this.show_replace;

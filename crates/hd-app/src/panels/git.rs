@@ -1177,30 +1177,31 @@ impl GitPanel {
                                     })),
                             )
                             .child(
-                                Button::new("diff-mode-sbs")
-                                    .xsmall()
-                                    .label(if self.diff_mode == DiffViewMode::SideBySide {
-                                        "[Side-by-Side]"
-                                    } else {
-                                        "Side-by-Side"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.diff_mode = DiffViewMode::SideBySide;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("diff-mode-uni")
-                                    .xsmall()
-                                    .label(if self.diff_mode == DiffViewMode::Unified {
-                                        "[Unified / Lines]"
-                                    } else {
-                                        "Unified / Lines"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.diff_mode = DiffViewMode::Unified;
-                                        cx.notify();
-                                    })),
+                                crate::ui::segmented_track(theme)
+                                    .child(
+                                        Button::new("diff-mode-sbs")
+                                            .xsmall()
+                                            .cursor_pointer()
+                                            .when(self.diff_mode == DiffViewMode::SideBySide, |b| b.primary())
+                                            .when(self.diff_mode != DiffViewMode::SideBySide, |b| b.ghost())
+                                            .label("Side-by-Side")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.diff_mode = DiffViewMode::SideBySide;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("diff-mode-uni")
+                                            .xsmall()
+                                            .cursor_pointer()
+                                            .when(self.diff_mode == DiffViewMode::Unified, |b| b.primary())
+                                            .when(self.diff_mode != DiffViewMode::Unified, |b| b.ghost())
+                                            .label("Unified / Lines")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.diff_mode = DiffViewMode::Unified;
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -1848,7 +1849,10 @@ impl GitPanel {
                                     .child(
                                         Button::new("git-amend")
                                             .xsmall()
-                                            .label(if self.amend { "[Amend]" } else { "Amend" })
+                                            .cursor_pointer()
+                                            .when(self.amend, |b| b.primary())
+                                            .when(!self.amend, |b| b.outline())
+                                            .label("Amend")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.amend = !this.amend;
                                                 cx.notify();
@@ -2868,11 +2872,10 @@ impl GitPanel {
                                                     .child(
                                                         Button::new(("cf-ours", bi))
                                                             .xsmall()
-                                                            .label(if choice == Some(ConflictChoice::Ours) {
-                                                                "[Accept Ours]"
-                                                            } else {
-                                                                "Accept Ours"
-                                                            })
+                                                            .cursor_pointer()
+                                                            .when(choice == Some(ConflictChoice::Ours), |b| b.primary())
+                                                            .when(choice != Some(ConflictChoice::Ours), |b| b.outline())
+                                                            .label("Accept Ours")
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     if let Some(slot) =
@@ -2889,11 +2892,10 @@ impl GitPanel {
                                                     .child(
                                                         Button::new(("cf-both", bi))
                                                             .xsmall()
-                                                            .label(if choice == Some(ConflictChoice::Both) {
-                                                                "[Accept Both]"
-                                                            } else {
-                                                                "Accept Both"
-                                                            })
+                                                            .cursor_pointer()
+                                                            .when(choice == Some(ConflictChoice::Both), |b| b.primary())
+                                                            .when(choice != Some(ConflictChoice::Both), |b| b.outline())
+                                                            .label("Accept Both")
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     if let Some(slot) =
@@ -2910,11 +2912,10 @@ impl GitPanel {
                                                     .child(
                                                         Button::new(("cf-theirs", bi))
                                                             .xsmall()
-                                                            .label(if choice == Some(ConflictChoice::Theirs) {
-                                                                "[Accept Theirs]"
-                                                            } else {
-                                                                "Accept Theirs"
-                                                            })
+                                                            .cursor_pointer()
+                                                            .when(choice == Some(ConflictChoice::Theirs), |b| b.primary())
+                                                            .when(choice != Some(ConflictChoice::Theirs), |b| b.outline())
+                                                            .label("Accept Theirs")
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     if let Some(slot) =

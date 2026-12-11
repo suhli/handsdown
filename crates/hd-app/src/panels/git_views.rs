@@ -1111,10 +1111,11 @@ impl Render for GitHistoryTabView {
                                     h.child(
                                         Button::new("htab-target-only")
                                             .xsmall()
-                                            .outline()
                                             .cursor_pointer()
+                                            .when(self.target_only_graph, |b| b.primary())
+                                            .when(!self.target_only_graph, |b| b.outline())
                                             .label(if self.target_only_graph {
-                                                "[Target Only]"
+                                                "Target Only"
                                             } else {
                                                 "All Commits"
                                             })
@@ -1467,18 +1468,14 @@ impl Render for GitHistoryTabView {
                             )),
                     )
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .flex_wrap()
+                        crate::ui::segmented_track(theme)
                             .child(
                                 Button::new("htab-m-graph")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.mode == HistoryPickerMode::RevisionGraph {
-                                        "[Revision Graph]"
-                                    } else {
-                                        "Revision Graph"
-                                    })
+                                    .when(self.mode == HistoryPickerMode::RevisionGraph, |b| b.primary())
+                                    .when(self.mode != HistoryPickerMode::RevisionGraph, |b| b.ghost())
+                                    .label("Revision Graph")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let reload = this.mode != HistoryPickerMode::RevisionGraph
                                             || this.graph_rows.is_empty();
@@ -1493,11 +1490,9 @@ impl Render for GitHistoryTabView {
                                 Button::new("htab-m-br")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.mode == HistoryPickerMode::Branches {
-                                        format!("[Branches ({})]", self.branches.len())
-                                    } else {
-                                        format!("Branches ({})", self.branches.len())
-                                    })
+                                    .when(self.mode == HistoryPickerMode::Branches, |b| b.primary())
+                                    .when(self.mode != HistoryPickerMode::Branches, |b| b.ghost())
+                                    .label(format!("Branches ({})", self.branches.len()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.mode = HistoryPickerMode::Branches;
                                         cx.notify();
@@ -1507,11 +1502,9 @@ impl Render for GitHistoryTabView {
                                 Button::new("htab-m-tag")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.mode == HistoryPickerMode::Tags {
-                                        format!("[Tags ({})]", self.tags.len())
-                                    } else {
-                                        format!("Tags ({})", self.tags.len())
-                                    })
+                                    .when(self.mode == HistoryPickerMode::Tags, |b| b.primary())
+                                    .when(self.mode != HistoryPickerMode::Tags, |b| b.ghost())
+                                    .label(format!("Tags ({})", self.tags.len()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.mode = HistoryPickerMode::Tags;
                                         cx.notify();
@@ -1521,11 +1514,9 @@ impl Render for GitHistoryTabView {
                                 Button::new("htab-m-hist")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.mode == HistoryPickerMode::History {
-                                        "[History]"
-                                    } else {
-                                        "History"
-                                    })
+                                    .when(self.mode == HistoryPickerMode::History, |b| b.primary())
+                                    .when(self.mode != HistoryPickerMode::History, |b| b.ghost())
+                                    .label("History")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.mode = HistoryPickerMode::History;
                                         this.target_only_graph = true;

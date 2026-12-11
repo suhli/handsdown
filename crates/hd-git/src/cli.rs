@@ -54,7 +54,10 @@ impl GitRepo {
     }
 
     pub fn run_with_stdin(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<CommandOutput> {
-        let mut full_args = Vec::with_capacity(args.len() + 2);
+        let mut full_args = Vec::with_capacity(args.len() + 3);
+        if is_read_only_git_cmd(args) {
+            full_args.push("--no-optional-locks");
+        }
         full_args.push("-c");
         full_args.push("core.quotepath=false");
         full_args.extend_from_slice(args);
@@ -127,4 +130,27 @@ pub fn discover_workspace_repos(
     }
 
     found
+}
+
+/// Returns true for read-only Git subcommands where `--no-optional-locks` should be passed
+/// so background status/log/diff refreshes never create `.git/index.lock` or trigger watcher loops.
+fn is_read_only_git_cmd(args: &[&str]) -> bool {
+    let Some(cmd) = args.first().copied() else {
+        return false;
+    };
+    match cmd {
+        "status" | "diff" | "log" | "show" | "blame" | "rev-parse" | "reflog" | "ls-files"
+        | "for-each-ref" | "cat-file" | "merge-base" => true,
+        "stash" => matches!(args.get(1).copied(), Some("list" | "show")),
+        "worktree" => matches!(args.get(1).copied(), Some("list")),
+        "submodule" => matches!(args.get(1).copied(), Some("status")),
+        "branch" => !args.iter().any(|a| {
+            matches!(
+                *a,
+                "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--set-upstream-to"
+            )
+        }),
+        "tag" => args.len() == 1 || args.iter().any(|a| *a == "-l" || *a == "--list"),
+        _ => false,
+    }
 }

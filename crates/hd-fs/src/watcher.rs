@@ -76,7 +76,10 @@ impl CoalescedWatcher {
                             }
                             for path in event.paths {
                                 if is_git_internal_path(&path) {
-                                    git_dirty = true;
+                                    // Ignore ephemeral `.git/*.lock` files so read/status probes never loop
+                                    if !is_git_ephemeral_lock(&path) {
+                                        git_dirty = true;
+                                    }
                                     continue;
                                 }
                                 if is_noisy_build_path(&path) {
@@ -187,6 +190,12 @@ fn should_ignore_event_kind(kind: &EventKind) -> bool {
 fn is_git_internal_path(path: &Path) -> bool {
     path.components()
         .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+}
+
+fn is_git_ephemeral_lock(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lock"))
 }
 
 fn is_noisy_build_path(path: &Path) -> bool {
