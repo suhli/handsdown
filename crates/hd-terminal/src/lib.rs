@@ -4,9 +4,10 @@ pub mod snapshot;
 
 pub use profiles::{discover_local_profiles, discover_wsl_profiles, merge_profiles};
 pub use session::{
-    DetectedLinkTarget, DetectedTerminalLink, GridSize, RenderCell, TermModifiers, TermMouseAction,
-    TermMouseButton, TermSelectionKind, TerminalFrame, TerminalModes, TerminalSearchHit,
-    TerminalSession, detect_link_in_row, encode_terminal_key,
+    ClearBufferAction, DetectedLinkTarget, DetectedTerminalLink, GridSize, RenderCell,
+    TermModifiers, TermMouseAction, TermMouseButton, TermSelectionKind, TerminalFrame,
+    TerminalModes, TerminalSearchHit, TerminalSession, detect_link_in_row, encode_terminal_key,
+    is_idle_cmd_prompt,
 };
 pub use snapshot::{
     CellStyle, LogicalLine, StyledSpan, TermColor, TerminalSnapshot, clear_all_snapshots,

@@ -11,7 +11,8 @@ pub use cache::{BoundedLruCache, CacheStats, CancelToken};
 pub use config::{
     AppConfig, AppearanceConfig, DiffViewMode, EditorConfig, FormatterRule, GitConfig, KeyContext,
     KeybindingConflict, KeybindingRule, PerformanceConfig, SearchConfig, ShellKind,
-    TerminalConfig, TerminalProfile, ThemePreference, WorkspaceConfig,
+    TerminalConfig, TerminalProfile, ThemePreference, WorkspaceConfig, format_keystroke_display,
+    keystroke_matches_spec,
 };
 pub use path_conv::{
     ParsedWslUnc, PathConversionError, convert_dropped_path_with, default_shell_kind_for_env,

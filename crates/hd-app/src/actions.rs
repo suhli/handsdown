@@ -50,7 +50,6 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-e", FocusExplorer, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-alt-w", SwitchWorkspace, None),
-        KeyBinding::new("ctrl-shift-k", ClearTerminalBuffer, None),
         KeyBinding::new("f5", RefreshGit, None),
         KeyBinding::new("escape", DismissOverlay, None),
     ]);
@@ -83,7 +82,6 @@ pub fn apply_config_keybindings(rules: &[hd_core::KeybindingRule], cx: &mut App)
             "editor.next_tab" => Some(Box::new(NextTab)),
             "editor.prev_tab" => Some(Box::new(PrevTab)),
             "editor.goto_line" => Some(Box::new(GoToLine)),
-            "terminal.clear_buffer" => Some(Box::new(ClearTerminalBuffer)),
             "git.refresh" => Some(Box::new(RefreshGit)),
             _ => None,
         };

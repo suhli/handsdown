@@ -7,12 +7,15 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hd_core::{ShellKind, TerminalProfile, WslBackend, format_dropped_paths};
+use hd_core::{
+    ShellKind, TerminalProfile, WslBackend, format_dropped_paths, format_keystroke_display,
+    keystroke_matches_spec,
+};
 use hd_terminal::{
-    DetectedLinkTarget, DetectedTerminalLink, RenderCell, TermColor, TermModifiers,
-    TermMouseAction, TermMouseButton, TermSelectionKind, TerminalFrame, TerminalSearchHit,
-    TerminalSession, detect_link_in_row, encode_terminal_key, load_snapshot, save_snapshot,
-    snapshot_dir,
+    ClearBufferAction, DetectedLinkTarget, DetectedTerminalLink, RenderCell, TermColor,
+    TermModifiers, TermMouseAction, TermMouseButton, TermSelectionKind, TerminalFrame,
+    TerminalSearchHit, TerminalSession, detect_link_in_row, encode_terminal_key, load_snapshot,
+    save_snapshot, snapshot_dir,
 };
 use parking_lot::Mutex;
 use std::ops::Range;
@@ -635,10 +638,29 @@ impl TerminalPanel {
 
     pub fn clear_active_buffer(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = self.active_session() {
-            session.clear_buffer(Some(&snapshot_dir()));
+            let action = session.clear_buffer(Some(&snapshot_dir()));
             self.search_hits.clear();
             self.active_search_idx = 0;
-            self.notice = Some("Cleared buffer & saved snapshot (shell still running)".into());
+            self.notice = Some(
+                match action {
+                    ClearBufferAction::AltScreenScrollbackOnly => {
+                        "Cleared scrollback & snapshot (TUI alternate screen preserved)"
+                    }
+                    ClearBufferAction::ShellCtrlLRedraw => {
+                        "Cleared buffer & snapshot (shell prompt redrawn)"
+                    }
+                    ClearBufferAction::CmdClsRedraw => {
+                        "Cleared buffer & snapshot (CMD viewport synced)"
+                    }
+                    ClearBufferAction::CmdPreservedActiveLine => {
+                        "Cleared scrollback & snapshot (active CMD line preserved)"
+                    }
+                    ClearBufferAction::LocalGridOnly => {
+                        "Cleared buffer & saved snapshot"
+                    }
+                }
+                .into(),
+            );
             cx.notify();
         }
     }
@@ -871,20 +893,40 @@ impl TerminalPanel {
         let ctrl = ks.modifiers.control;
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
+        let platform = ks.modifiers.platform;
+        let key = ks.key.as_str();
 
-        // Context-aware Terminal shortcuts
-        if ctrl && shift && ks.key.eq_ignore_ascii_case("f") {
+        // Resolve live Terminal keybindings from AppConfig (with safe defaults)
+        let matches_action = |action: &str, default_spec: &str| -> bool {
+            let wb = self.workbench.read(cx);
+            let spec = wb.config.keybinding_for(action).unwrap_or(default_spec);
+            keystroke_matches_spec(spec, ctrl, shift, alt, platform, key)
+        };
+
+        let default_clear_buf = if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-shift-k"
+        };
+
+        // Context-aware customizable Terminal shortcuts
+        if matches_action("terminal.clear_buffer", default_clear_buf) {
+            cx.stop_propagation();
+            self.clear_active_buffer(cx);
+            return;
+        }
+        if matches_action("terminal.find", "ctrl-shift-f") {
             cx.stop_propagation();
             self.open_search(window, cx);
             return;
         }
-        if ctrl && shift && ks.key.eq_ignore_ascii_case("a") {
+        if matches_action("terminal.select_all", "ctrl-shift-a") {
             cx.stop_propagation();
             session.select_all();
             cx.notify();
             return;
         }
-        if ctrl && shift && ks.key.eq_ignore_ascii_case("c") {
+        if matches_action("terminal.force_copy", "ctrl-shift-c") {
             cx.stop_propagation();
             if let Some(sel) = session.selected_text() {
                 cx.write_to_clipboard(ClipboardItem::new_string(sel));
@@ -894,12 +936,7 @@ impl TerminalPanel {
             }
             return;
         }
-        if ctrl && shift && ks.key.eq_ignore_ascii_case("k") {
-            cx.stop_propagation();
-            self.clear_active_buffer(cx);
-            return;
-        }
-        if ctrl && !shift && !alt && ks.key.eq_ignore_ascii_case("c") {
+        if matches_action("terminal.copy_or_interrupt", "ctrl-c") {
             if let Ok(Some(copied)) = session.handle_ctrl_c() {
                 cx.write_to_clipboard(ClipboardItem::new_string(copied));
                 self.notice = Some("Copied selection".into());
@@ -907,7 +944,7 @@ impl TerminalPanel {
             }
             return;
         }
-        if ctrl && !shift && !alt && ks.key.eq_ignore_ascii_case("v") {
+        if matches_action("terminal.paste", "ctrl-v") {
             if let Some(item) = cx.read_from_clipboard() {
                 if let Some(text) = item.text() {
                     let _ = session.paste_text(&text);
@@ -916,31 +953,28 @@ impl TerminalPanel {
             return;
         }
 
-        // Scrollback navigation shortcuts (Shift+PageUp/PageDown/Home/End) when not in alternate screen
+        // Scrollback navigation shortcuts when not in alternate screen
         let modes = session.mode_flags();
-        if shift && !ctrl && !alt && !modes.alt_screen {
-            match ks.key.as_str() {
-                "pageup" => {
-                    session.scroll_page_up();
-                    cx.notify();
-                    return;
-                }
-                "pagedown" => {
-                    session.scroll_page_down();
-                    cx.notify();
-                    return;
-                }
-                "home" => {
-                    session.scroll_to_top();
-                    cx.notify();
-                    return;
-                }
-                "end" => {
-                    session.scroll_to_bottom();
-                    cx.notify();
-                    return;
-                }
-                _ => {}
+        if !modes.alt_screen {
+            if matches_action("terminal.scroll_page_up", "shift-pageup") {
+                session.scroll_page_up();
+                cx.notify();
+                return;
+            }
+            if matches_action("terminal.scroll_page_down", "shift-pagedown") {
+                session.scroll_page_down();
+                cx.notify();
+                return;
+            }
+            if matches_action("terminal.scroll_top", "shift-home") {
+                session.scroll_to_top();
+                cx.notify();
+                return;
+            }
+            if matches_action("terminal.scroll_bottom", "shift-end") {
+                session.scroll_to_bottom();
+                cx.notify();
+                return;
             }
         }
 
@@ -1039,9 +1073,27 @@ impl TerminalPanel {
         let muted_col = theme.muted_foreground;
         let list_active = theme.list_active;
 
+        let shortcut_label = |action: &str, fallback: &str| -> String {
+            let wb = self.workbench.read(cx);
+            let spec = wb.config.keybinding_for(action).unwrap_or(fallback);
+            format_keystroke_display(spec)
+        };
+        let copy_sc = shortcut_label("terminal.force_copy", "ctrl-shift-c");
+        let paste_sc = shortcut_label("terminal.paste", "ctrl-v");
+        let sel_all_sc = shortcut_label("terminal.select_all", "ctrl-shift-a");
+        let find_sc = shortcut_label("terminal.find", "ctrl-shift-f");
+        let clear_buf_sc = shortcut_label(
+            "terminal.clear_buffer",
+            if cfg!(target_os = "macos") {
+                "cmd-k"
+            } else {
+                "ctrl-shift-k"
+            },
+        );
+
         let make_item = |id: &'static str,
                          label: &'static str,
-                         shortcut: &'static str,
+                         shortcut: String,
                          enabled: bool,
                          on_click: Box<dyn Fn(&mut TerminalPanel, &mut Window, &mut Context<TerminalPanel>)>|
          -> AnyElement {
@@ -1097,7 +1149,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-copy",
                 "Copy",
-                "Ctrl+Shift+C",
+                copy_sc,
                 has_selection,
                 Box::new(move |this, _, cx| {
                     if let Some(sel) = s_copy.selected_text() {
@@ -1110,7 +1162,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-paste",
                 "Paste",
-                "Ctrl+V",
+                paste_sc,
                 true,
                 Box::new(move |_, _, cx| {
                     if let Some(item) = cx.read_from_clipboard() {
@@ -1123,7 +1175,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-select-all",
                 "Select All",
-                "Ctrl+Shift+A",
+                sel_all_sc,
                 true,
                 Box::new(move |_, _, _| {
                     s_sel_all.select_all();
@@ -1132,7 +1184,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-find",
                 "Find in Scrollback",
-                "Ctrl+Shift+F",
+                find_sc,
                 true,
                 Box::new(|this, window, cx| {
                     this.open_search(window, cx);
@@ -1142,7 +1194,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-split-h",
                 "Split Horizontally",
-                "",
+                String::new(),
                 true,
                 Box::new(|this, _, cx| {
                     this.split_active_tab(SplitLayout::Horizontal, cx);
@@ -1151,7 +1203,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-split-v",
                 "Split Vertically",
-                "",
+                String::new(),
                 true,
                 Box::new(|this, _, cx| {
                     this.split_active_tab(SplitLayout::Vertical, cx);
@@ -1161,7 +1213,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-cls",
                 "Clear Screen",
-                "",
+                String::new(),
                 true,
                 Box::new(move |this, _, _| {
                     s_cls.clear_screen();
@@ -1171,7 +1223,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-clr-sb",
                 "Clear Scrollback",
-                "",
+                String::new(),
                 true,
                 Box::new(move |this, _, _| {
                     s_clr_sb.clear_scrollback();
@@ -1182,7 +1234,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-clr-buf",
                 "Clear Buffer & Snapshot",
-                "Ctrl+Shift+K",
+                clear_buf_sc,
                 true,
                 Box::new(|this, _, cx| {
                     this.clear_active_buffer(cx);
@@ -1191,7 +1243,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-clr-saved",
                 "Clear Saved History",
-                "",
+                String::new(),
                 true,
                 Box::new(move |this, _, _| {
                     s_clr_saved.clear_saved_history(&snapshot_dir());
@@ -1202,7 +1254,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-reset",
                 "Reset Terminal",
-                "",
+                String::new(),
                 true,
                 Box::new(move |this, _, _| {
                     s_reset.reset_terminal();
@@ -1212,7 +1264,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-restart",
                 "Restart Shell",
-                "",
+                String::new(),
                 true,
                 Box::new(move |this, _, _| {
                     match s_restart.restart_shell() {
@@ -1224,7 +1276,7 @@ impl TerminalPanel {
             make_item(
                 "term-ctx-save-snap",
                 "Save Snapshot",
-                "",
+                String::new(),
                 true,
                 Box::new(|this, _, cx| {
                     this.save_all_snapshots(cx);
@@ -2452,17 +2504,27 @@ impl Render for TerminalPanel {
                                         }
                                     })),
                             )
-                            .child(
+                            .child({
+                                let clear_buf_tip = {
+                                    let wb = self.workbench.read(cx);
+                                    let spec = wb.config.keybinding_for("terminal.clear_buffer").unwrap_or(
+                                        if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-shift-k" }
+                                    );
+                                    format!(
+                                        "{}: Clear Screen, Scrollback & Saved Snapshot (adapts to PowerShell/CMD/WSL/Bash)",
+                                        format_keystroke_display(spec)
+                                    )
+                                };
                                 Button::new("term-clear-buf")
                                     .xsmall()
                                     .ghost()
                                     .cursor_pointer()
                                     .label("Clear Buf")
-                                    .tooltip("Ctrl+Shift+K: Clear Screen, Scrollback & Saved Snapshot")
+                                    .tooltip(clear_buf_tip)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.clear_active_buffer(cx);
-                                    })),
-                            )
+                                    }))
+                            })
                             .child(
                                 Button::new("term-reset")
                                     .xsmall()

@@ -485,7 +485,11 @@ pub fn default_keybindings() -> Vec<KeybindingRule> {
         },
         KeybindingRule {
             action: "terminal.clear_buffer".into(),
-            keystroke: "ctrl-shift-k".into(),
+            keystroke: if cfg!(target_os = "macos") {
+                "cmd-k".into()
+            } else {
+                "ctrl-shift-k".into()
+            },
             context: KeyContext::Terminal,
             description: "Clear Screen, Scrollback & Saved Snapshot".into(),
         },
@@ -611,11 +615,125 @@ impl AppConfig {
         self.keybindings = default_keybindings();
     }
 
+    pub fn keybinding_for(&self, action: &str) -> Option<&str> {
+        self.keybindings
+            .iter()
+            .find(|r| r.action == action)
+            .map(|r| r.keystroke.as_str())
+    }
+
     pub fn formatter_for_language(&self, language: &str) -> Option<&FormatterRule> {
         self.formatters
             .iter()
             .find(|f| f.enabled && f.language.eq_ignore_ascii_case(language))
     }
+}
+
+/// Checks whether a pressed keystroke matches a configured keybinding string such as
+/// `"ctrl-shift-k"`, `"cmd-k"`, `"ctrl-l"`, `"shift-pageup"`, or `"ctrl--"`.
+pub fn keystroke_matches_spec(
+    spec: &str,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    platform: bool,
+    key: &str,
+) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut want_ctrl = false;
+    let mut want_shift = false;
+    let mut want_alt = false;
+    let mut want_platform = false;
+    let mut want_key: Option<&str> = None;
+
+    let (prefix, trailing_dash) = if trimmed == "-" {
+        ("", true)
+    } else if let Some(p) = trimmed.strip_suffix("--") {
+        (p, true)
+    } else {
+        (trimmed, false)
+    };
+
+    for part in prefix.split('-') {
+        if part.is_empty() {
+            continue;
+        }
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => want_ctrl = true,
+            "shift" => want_shift = true,
+            "alt" | "option" => want_alt = true,
+            "cmd" | "super" | "meta" | "win" => want_platform = true,
+            _ => want_key = Some(part),
+        }
+    }
+    if trailing_dash {
+        want_key = Some("-");
+    }
+
+    let Some(expected_key) = want_key else {
+        return false;
+    };
+    let norm_expected = match expected_key.to_ascii_lowercase().as_str() {
+        "esc" => "escape",
+        "del" => "delete",
+        "ins" => "insert",
+        "pgup" => "pageup",
+        "pgdn" => "pagedown",
+        _ => expected_key,
+    };
+    ctrl == want_ctrl
+        && shift == want_shift
+        && alt == want_alt
+        && platform == want_platform
+        && key.eq_ignore_ascii_case(norm_expected)
+}
+
+/// Formats a normalized keybinding spec (e.g. `"ctrl-shift-k"`) for tooltips and menus (`"Ctrl+Shift+K"`).
+pub fn format_keystroke_display(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (prefix, trailing_dash) = if trimmed == "-" {
+        ("", true)
+    } else if let Some(p) = trimmed.strip_suffix("--") {
+        (p, true)
+    } else {
+        (trimmed, false)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for part in prefix.split('-') {
+        if part.is_empty() {
+            continue;
+        }
+        let label = match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => "Ctrl".into(),
+            "shift" => "Shift".into(),
+            "alt" | "option" => "Alt".into(),
+            "cmd" | "super" | "meta" => "Cmd".into(),
+            "pageup" => "PgUp".into(),
+            "pagedown" => "PgDn".into(),
+            "escape" | "esc" => "Esc".into(),
+            "delete" | "del" => "Del".into(),
+            "insert" | "ins" => "Ins".into(),
+            "tab" => "Tab".into(),
+            "home" => "Home".into(),
+            "end" => "End".into(),
+            other if other.len() == 1 => other.to_ascii_uppercase(),
+            other if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) => {
+                other.to_ascii_uppercase()
+            }
+            other => other.to_string(),
+        };
+        parts.push(label);
+    }
+    if trailing_dash {
+        parts.push("-".into());
+    }
+    parts.join("+")
 }
 
 #[cfg(test)]
@@ -650,5 +768,51 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].keystroke, "ctrl-p");
         assert_eq!(conflicts[0].actions.len(), 2);
+    }
+
+    #[test]
+    fn matches_and_formats_keystroke_specs() {
+        assert!(keystroke_matches_spec(
+            "ctrl-shift-k",
+            true,
+            true,
+            false,
+            false,
+            "k"
+        ));
+        assert!(!keystroke_matches_spec(
+            "ctrl-shift-k",
+            true,
+            false,
+            false,
+            false,
+            "k"
+        ));
+        assert!(keystroke_matches_spec(
+            "cmd-k",
+            false,
+            false,
+            false,
+            true,
+            "K"
+        ));
+        assert!(keystroke_matches_spec(
+            "shift-pgup",
+            false,
+            true,
+            false,
+            false,
+            "pageup"
+        ));
+        assert!(keystroke_matches_spec(
+            "ctrl--",
+            true,
+            false,
+            false,
+            false,
+            "-"
+        ));
+        assert_eq!(format_keystroke_display("ctrl-shift-k"), "Ctrl+Shift+K");
+        assert_eq!(format_keystroke_display("shift-pageup"), "Shift+PgUp");
     }
 }

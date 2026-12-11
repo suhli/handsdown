@@ -12,7 +12,7 @@ use alacritty_terminal::term::{Config as TermConfig, TermMode};
 use alacritty_terminal::vte::ansi::{self, ClearMode, Color, CursorShape, Handler, NamedColor};
 use anyhow::{Context, Result};
 use chrono::Utc;
-use hd_core::TerminalProfile;
+use hd_core::{ShellKind, TerminalProfile};
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
@@ -20,6 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy)]
@@ -150,6 +151,20 @@ pub struct TerminalSearchHit {
     pub line_text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearBufferAction {
+    /// Alternate screen (TUI such as vim/htop/tmux): cleared scrollback & snapshot only, left TUI screen intact.
+    AltScreenScrollbackOnly,
+    /// PowerShell/Pwsh (PSReadLine) or POSIX/WSL shell (Bash/Zsh/Fish): cleared buffer + sent Ctrl+L (`\x0c`) for clean prompt redraw at row 0.
+    ShellCtrlLRedraw,
+    /// Windows CMD at an idle prompt: cleared buffer + ran `cls` so ConPTY resets cursor to `(0, 0)` with a fresh prompt.
+    CmdClsRedraw,
+    /// Windows CMD with a busy foreground command or partial input: cleared scrollback + lines above cursor without interrupting input/process.
+    CmdPreservedActiveLine,
+    /// Headless or exited terminal: cleared local grid, scrollback, and snapshot.
+    LocalGridOnly,
+}
+
 #[derive(Debug, Default)]
 struct SessionEvents {
     title: Mutex<Option<String>>,
@@ -157,6 +172,9 @@ struct SessionEvents {
     commands: Mutex<Vec<String>>,
     dirty_gen: AtomicU64,
     exited: AtomicBool,
+    /// Short window after Clear Buffer during which any blank lines pushed into scrollback
+    /// by shell/ConPTY `ED 2` (`\x1b[2J`) redraw sequences are automatically purged.
+    purge_scrollback_until: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone)]
@@ -359,6 +377,20 @@ impl TerminalSession {
                             {
                                 let mut term = term_arc.lock();
                                 parser.advance(&mut *term, chunk);
+                                let purge_active = {
+                                    let mut guard = events_arc.purge_scrollback_until.lock();
+                                    match *guard {
+                                        Some(deadline) if Instant::now() < deadline => true,
+                                        Some(_) => {
+                                            *guard = None;
+                                            false
+                                        }
+                                        None => false,
+                                    }
+                                };
+                                if purge_active && term.grid().history_size() > 0 {
+                                    term.clear_screen(ClearMode::Saved);
+                                }
                             }
                             events_arc.dirty_gen.fetch_add(1, Ordering::Relaxed);
                         }
@@ -664,19 +696,95 @@ impl TerminalSession {
         self.events.dirty_gen.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Clear Buffer (Ctrl+Shift+K): clears active screen AND scrollback AND removes persisted snapshot,
-    /// without terminating the running shell or foreground process.
-    pub fn clear_buffer(&self, snapshot_dir: Option<&Path>) {
-        {
+    /// Clear Buffer (default `Ctrl+Shift+K` on Windows/Linux, `Cmd+K` on macOS):
+    /// clears active screen, scrollback, selection, and saved snapshot without killing the shell,
+    /// adapting prompt redraw and ConPTY synchronization to the active `ShellKind` and terminal mode:
+    /// - Alternate screen (`vim`/`htop`/`tmux`): clears scrollback & snapshot only (never disturbs TUI).
+    /// - PowerShell / Pwsh / Bash / Zsh / Fish / WSL / Custom: clears grid + scrollback and sends `Ctrl+L` (`\x0c`)
+    ///   so PSReadLine / Readline / Zle / Fish clears ConPTY/PTY viewport, homes cursor to `(0, 0)`, and redraws the prompt
+    ///   while preserving any partially-typed command.
+    /// - Windows CMD (`cmd.exe`): never sends `^L`; at an idle `C:\...>` prompt runs `cls\r` to sync ConPTY cursor to `(0, 0)`,
+    ///   and when busy or with partial input clears scrollback + lines above cursor while preserving the active line.
+    pub fn clear_buffer(&self, snapshot_dir: Option<&Path>) -> ClearBufferAction {
+        let has_live_pty = !self.is_exited() && self.pty_writer.lock().is_some();
+
+        let (action, pty_redraw_bytes): (ClearBufferAction, Option<&'static [u8]>) = {
             let mut term = self.term.lock();
-            term.clear_screen(ClearMode::All);
-            term.clear_screen(ClearMode::Saved);
+            term.selection = None;
             term.scroll_display(Scroll::Bottom);
-        }
+
+            if term.mode().contains(TermMode::ALT_SCREEN) {
+                term.clear_screen(ClearMode::Saved);
+                (ClearBufferAction::AltScreenScrollbackOnly, None)
+            } else if !has_live_pty {
+                term.clear_screen(ClearMode::All);
+                term.clear_screen(ClearMode::Saved);
+                term.goto(0, 0);
+                (ClearBufferAction::LocalGridOnly, None)
+            } else {
+                match self.profile.kind {
+                    ShellKind::Cmd => {
+                        let cursor_pt = term.grid().cursor.point;
+                        let cols = term.grid().columns();
+                        let line = &term.grid()[cursor_pt.line];
+                        let mut before = String::with_capacity(cursor_pt.column.0);
+                        let mut after = String::new();
+                        for col in 0..cols {
+                            let cell = &line[Column(col)];
+                            if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                                || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                            {
+                                continue;
+                            }
+                            if col < cursor_pt.column.0 {
+                                before.push(cell.c);
+                            } else {
+                                after.push(cell.c);
+                            }
+                        }
+
+                        if is_idle_cmd_prompt(&before, &after) {
+                            term.clear_screen(ClearMode::All);
+                            term.clear_screen(ClearMode::Saved);
+                            term.goto(0, 0);
+                            (ClearBufferAction::CmdClsRedraw, Some(b"cls\r"))
+                        } else {
+                            // Preserve active command/process output row while wiping scrollback & rows above
+                            term.clear_screen(ClearMode::Saved);
+                            if cursor_pt.line.0 > 0 {
+                                term.grid_mut().reset_region(..cursor_pt.line);
+                            }
+                            (ClearBufferAction::CmdPreservedActiveLine, None)
+                        }
+                    }
+                    ShellKind::PowerShell
+                    | ShellKind::Pwsh
+                    | ShellKind::Bash
+                    | ShellKind::Zsh
+                    | ShellKind::Fish
+                    | ShellKind::Wsl { .. }
+                    | ShellKind::Custom => {
+                        term.clear_screen(ClearMode::All);
+                        term.clear_screen(ClearMode::Saved);
+                        term.goto(0, 0);
+                        (ClearBufferAction::ShellCtrlLRedraw, Some(b"\x0c"))
+                    }
+                }
+            }
+        };
+
         if let Some(dir) = snapshot_dir {
             let _ = delete_snapshot(dir, &self.id);
         }
+
+        if let Some(bytes) = pty_redraw_bytes {
+            *self.events.purge_scrollback_until.lock() =
+                Some(Instant::now() + Duration::from_millis(350));
+            let _ = self.write_input(bytes);
+        }
+
         self.events.dirty_gen.fetch_add(1, Ordering::Relaxed);
+        action
     }
 
     pub fn reset_terminal(&self) {
@@ -1448,6 +1556,16 @@ fn looks_like_file_path(path: &str) -> bool {
     }
 }
 
+/// Returns true when a `cmd.exe` cursor line looks like an idle prompt (e.g. `C:\Users\dev>`)
+/// with no text typed after the prompt and no redirection `>` inside a typed command.
+pub fn is_idle_cmd_prompt(before_cursor: &str, after_cursor: &str) -> bool {
+    if !after_cursor.trim().is_empty() {
+        return false;
+    }
+    let trimmed = before_cursor.trim_end();
+    trimmed.len() >= 2 && trimmed.ends_with('>') && trimmed.matches('>').count() == 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1685,5 +1803,38 @@ mod tests {
         session.scroll_to_history_line(hits[0].history_line);
         let frame = session.render_frame();
         assert!(frame.display_offset > 0);
+    }
+
+    #[test]
+    fn clear_buffer_adapts_to_alt_screen_and_cmd_prompt_detection() {
+        // Alt-screen TUI must NOT be wiped, only scrollback purged
+        let session = TerminalSession::new_headless(test_profile(), 80, 10, 500);
+        for i in 0..30 {
+            session.feed_bytes(format!("normal line {i}\r\n").as_bytes());
+        }
+        // Enter alt screen, home cursor, and write TUI content
+        session.feed_bytes(b"\x1b[?1049h\x1b[HVIM_TUI_BUFFER");
+        let act = session.clear_buffer(None);
+        assert_eq!(act, ClearBufferAction::AltScreenScrollbackOnly);
+        let frame = session.render_frame();
+        assert!(frame.alt_screen);
+        let row0: String = frame.lines[0].iter().map(|c| c.c).collect();
+        assert!(row0.starts_with("VIM_TUI_BUFFER"));
+
+        // Leave alt screen -> normal headless clear homes cursor to (0, 0) with 0 scrollback
+        session.feed_bytes(b"\x1b[?1049l");
+        let act2 = session.clear_buffer(None);
+        assert_eq!(act2, ClearBufferAction::LocalGridOnly);
+        let frame2 = session.render_frame();
+        assert_eq!(frame2.history_size, 0);
+        assert_eq!((frame2.cursor_row, frame2.cursor_col), (0, 0));
+
+        // CMD idle prompt detection
+        assert!(is_idle_cmd_prompt("C:\\Users\\dev>", ""));
+        assert!(is_idle_cmd_prompt("D:\\Projects\\handsdown>", "   "));
+        assert!(!is_idle_cmd_prompt("C:\\Users\\dev>cargo test", ""));
+        assert!(!is_idle_cmd_prompt("C:\\Users\\dev>echo hi >", ""));
+        assert!(!is_idle_cmd_prompt("C:\\Users\\dev>", "dir"));
+        assert!(!is_idle_cmd_prompt("Compiling hd-app...", ""));
     }
 }
