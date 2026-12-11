@@ -80,8 +80,10 @@ impl WorkbenchView {
         let focus_handle = cx.focus_handle();
         let workbench = cx.new(|_| WorkbenchModel::new(initial_root, boot_started));
 
-        // Apply configured theme immediately
+        // Apply configured theme and custom keybindings immediately
         let theme_pref = workbench.read(cx).config.appearance.theme;
+        let kb_rules = workbench.read(cx).config.keybindings.clone();
+        crate::actions::apply_config_keybindings(&kb_rules, cx);
         match theme_pref {
             ThemePreference::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
             ThemePreference::Light => Theme::change(ThemeMode::Light, Some(window), cx),

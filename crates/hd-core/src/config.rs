@@ -342,6 +342,7 @@ pub fn default_formatters() -> Vec<FormatterRule> {
 
 pub fn default_keybindings() -> Vec<KeybindingRule> {
     vec![
+        // Global
         KeybindingRule {
             action: "workbench.command_palette".into(),
             keystroke: "ctrl-shift-p".into(),
@@ -355,6 +356,49 @@ pub fn default_keybindings() -> Vec<KeybindingRule> {
             description: "Quick Open File".into(),
         },
         KeybindingRule {
+            action: "workbench.global_search".into(),
+            keystroke: "ctrl-shift-f".into(),
+            context: KeyContext::Global,
+            description: "Global Search".into(),
+        },
+        KeybindingRule {
+            action: "workbench.focus_explorer".into(),
+            keystroke: "ctrl-shift-e".into(),
+            context: KeyContext::Global,
+            description: "Focus Workspace Explorer".into(),
+        },
+        KeybindingRule {
+            action: "workbench.toggle_git".into(),
+            keystroke: "ctrl-shift-g".into(),
+            context: KeyContext::Global,
+            description: "Focus Source Control".into(),
+        },
+        KeybindingRule {
+            action: "workbench.toggle_terminal".into(),
+            keystroke: "ctrl-`".into(),
+            context: KeyContext::Global,
+            description: "Toggle Terminal Panel".into(),
+        },
+        KeybindingRule {
+            action: "workbench.switch_workspace".into(),
+            keystroke: "ctrl-alt-w".into(),
+            context: KeyContext::Global,
+            description: "Switch Workspace".into(),
+        },
+        KeybindingRule {
+            action: "workbench.open_settings".into(),
+            keystroke: "ctrl-,".into(),
+            context: KeyContext::Global,
+            description: "Toggle Settings".into(),
+        },
+        // Editor
+        KeybindingRule {
+            action: "editor.save".into(),
+            keystroke: "ctrl-s".into(),
+            context: KeyContext::Editor,
+            description: "Save Active File".into(),
+        },
+        KeybindingRule {
             action: "editor.close_tab".into(),
             keystroke: "ctrl-w".into(),
             context: KeyContext::Editor,
@@ -364,7 +408,7 @@ pub fn default_keybindings() -> Vec<KeybindingRule> {
             action: "editor.new_tab".into(),
             keystroke: "ctrl-t".into(),
             context: KeyContext::Editor,
-            description: "New Editor / Terminal Tab".into(),
+            description: "New Editor Tab".into(),
         },
         KeybindingRule {
             action: "editor.new_file".into(),
@@ -385,34 +429,10 @@ pub fn default_keybindings() -> Vec<KeybindingRule> {
             description: "Switch to Next Editor Tab".into(),
         },
         KeybindingRule {
-            action: "workbench.global_search".into(),
-            keystroke: "ctrl-shift-f".into(),
-            context: KeyContext::Global,
-            description: "Global Search".into(),
-        },
-        KeybindingRule {
-            action: "workbench.toggle_terminal".into(),
-            keystroke: "ctrl-`".into(),
-            context: KeyContext::Global,
-            description: "Toggle Terminal Panel".into(),
-        },
-        KeybindingRule {
-            action: "workbench.toggle_git".into(),
-            keystroke: "ctrl-shift-g".into(),
-            context: KeyContext::Global,
-            description: "Focus Git Panel".into(),
-        },
-        KeybindingRule {
-            action: "workbench.switch_workspace".into(),
-            keystroke: "ctrl-alt-w".into(),
-            context: KeyContext::Global,
-            description: "Switch Workspace".into(),
-        },
-        KeybindingRule {
-            action: "editor.save".into(),
-            keystroke: "ctrl-s".into(),
+            action: "editor.prev_tab".into(),
+            keystroke: "ctrl-shift-tab".into(),
             context: KeyContext::Editor,
-            description: "Save Active File".into(),
+            description: "Switch to Previous Editor Tab".into(),
         },
         KeybindingRule {
             action: "editor.find".into(),
@@ -432,6 +452,7 @@ pub fn default_keybindings() -> Vec<KeybindingRule> {
             context: KeyContext::Editor,
             description: "Format Document".into(),
         },
+        // Terminal
         KeybindingRule {
             action: "terminal.copy_or_interrupt".into(),
             keystroke: "ctrl-c".into(),
@@ -451,11 +472,60 @@ pub fn default_keybindings() -> Vec<KeybindingRule> {
             description: "Force Copy from Terminal".into(),
         },
         KeybindingRule {
+            action: "terminal.select_all".into(),
+            keystroke: "ctrl-shift-a".into(),
+            context: KeyContext::Terminal,
+            description: "Select All Terminal Content".into(),
+        },
+        KeybindingRule {
+            action: "terminal.find".into(),
+            keystroke: "ctrl-shift-f".into(),
+            context: KeyContext::Terminal,
+            description: "Find in Terminal Scrollback".into(),
+        },
+        KeybindingRule {
             action: "terminal.clear_buffer".into(),
             keystroke: "ctrl-shift-k".into(),
             context: KeyContext::Terminal,
             description: "Clear Screen, Scrollback & Saved Snapshot".into(),
         },
+        KeybindingRule {
+            action: "terminal.new_tab".into(),
+            keystroke: "ctrl-t".into(),
+            context: KeyContext::Terminal,
+            description: "New Terminal Tab (when focused)".into(),
+        },
+        KeybindingRule {
+            action: "terminal.close_tab".into(),
+            keystroke: "ctrl-w".into(),
+            context: KeyContext::Terminal,
+            description: "Close Active Terminal Tab (when focused)".into(),
+        },
+        KeybindingRule {
+            action: "terminal.scroll_page_up".into(),
+            keystroke: "shift-pageup".into(),
+            context: KeyContext::Terminal,
+            description: "Scroll Scrollback Page Up".into(),
+        },
+        KeybindingRule {
+            action: "terminal.scroll_page_down".into(),
+            keystroke: "shift-pagedown".into(),
+            context: KeyContext::Terminal,
+            description: "Scroll Scrollback Page Down".into(),
+        },
+        KeybindingRule {
+            action: "terminal.scroll_top".into(),
+            keystroke: "shift-home".into(),
+            context: KeyContext::Terminal,
+            description: "Scroll to Top of History".into(),
+        },
+        KeybindingRule {
+            action: "terminal.scroll_bottom".into(),
+            keystroke: "shift-end".into(),
+            context: KeyContext::Terminal,
+            description: "Scroll to Bottom (Live Prompt)".into(),
+        },
+        // Git
         KeybindingRule {
             action: "git.refresh".into(),
             keystroke: "f5".into(),
@@ -488,9 +558,18 @@ impl AppConfig {
         }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config at {}", path.display()))?;
-        let parsed: Self = toml::from_str(&raw)
+        let mut parsed: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse TOML config at {}", path.display()))?;
+        parsed.merge_missing_default_keybindings();
         Ok(parsed)
+    }
+
+    fn merge_missing_default_keybindings(&mut self) {
+        for def in default_keybindings() {
+            if !self.keybindings.iter().any(|k| k.action == def.action) {
+                self.keybindings.push(def);
+            }
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
