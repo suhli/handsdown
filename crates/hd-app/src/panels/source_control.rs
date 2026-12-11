@@ -492,7 +492,18 @@ impl Render for SourceControlPanel {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("SOURCE CONTROL"),
+                            .truncate()
+                            .child({
+                                let ws_name = self
+                                    .workbench
+                                    .read(cx)
+                                    .active_workspace()
+                                    .map(|w| w.name.clone());
+                                match ws_name {
+                                    Some(name) => format!("SOURCE CONTROL · {name}"),
+                                    None => "SOURCE CONTROL".into(),
+                                }
+                            }),
                     )
                     .when(self.is_valid_repo, |h| {
                         h.child(

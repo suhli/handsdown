@@ -497,17 +497,18 @@ impl TerminalPanel {
 
     fn default_profile(&self, cx: &App) -> TerminalProfile {
         let wb = self.workbench.read(cx);
-        if let Some(ref def_id) = wb.config.terminal.default_profile_id {
-            if let Some(p) = wb.terminal_profiles.iter().find(|p| &p.id == def_id) {
-                return p.clone();
-            }
-        }
+        // When the focused workspace runs inside WSL, prefer its matching WSL distro shell
         if let Some(hd_core::WorkspaceEnv::Wsl { distro, .. }) =
             wb.active_workspace().map(|w| &w.env)
         {
             if let Some(p) = wb.terminal_profiles.iter().find(|p| {
                 matches!(&p.kind, ShellKind::Wsl { distro: d } if d.eq_ignore_ascii_case(distro))
             }) {
+                return p.clone();
+            }
+        }
+        if let Some(ref def_id) = wb.config.terminal.default_profile_id {
+            if let Some(p) = wb.terminal_profiles.iter().find(|p| &p.id == def_id) {
                 return p.clone();
             }
         }

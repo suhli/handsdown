@@ -349,6 +349,9 @@ impl WorkbenchModel {
 
     pub fn open_file(&mut self, path: PathBuf, line: Option<usize>, cx: &mut Context<Self>) {
         let _span = PerfSpan::ui_with("workbench.open_file", path.display().to_string());
+        if let Some(ws_id) = self.registry.workspace_for_path(&path).map(|w| w.id) {
+            self.switch_workspace(ws_id, cx);
+        }
         if let Some(ws) = self.registry.active_mut() {
             ws.record_recent_file(path.clone());
         }
@@ -452,6 +455,11 @@ impl WorkbenchModel {
         cx: &mut Context<Self>,
     ) {
         if self.active_editor_path != path {
+            if let Some(ref p) = path {
+                if let Some(ws_id) = self.registry.workspace_for_path(p).map(|w| w.id) {
+                    self.switch_workspace(ws_id, cx);
+                }
+            }
             self.active_editor_path = path;
             cx.emit(WorkbenchEvent::ActiveEditorChanged);
             cx.notify();
@@ -462,19 +470,21 @@ impl WorkbenchModel {
         self.registry.workspace_for_path(path)
     }
 
-    /// Resolves the default Workspace for Global Search:
-    /// 1) the Workspace owning the currently active Editor file;
-    /// 2) otherwise the active Workspace (if it has directories);
+    /// Resolves the primary Directory Workspace for workspace-scoped operations (Search, Quick Open):
+    /// 1) the currently focused Workspace (if it has directories);
+    /// 2) otherwise the Workspace owning the currently active Editor file;
     /// 3) otherwise the first Directory Workspace.
-    pub fn editor_workspace(&self) -> Option<&WorkspaceState> {
-        if let Some(ref p) = self.active_editor_path {
-            if let Some(ws) = self.registry.workspace_for_path(p) {
-                return Some(ws);
-            }
-        }
+    pub fn focused_directory_workspace(&self) -> Option<&WorkspaceState> {
         if let Some(active) = self.active_workspace() {
             if active.has_directories() {
                 return Some(active);
+            }
+        }
+        if let Some(ref p) = self.active_editor_path {
+            if let Some(ws) = self.registry.workspace_for_path(p) {
+                if ws.has_directories() {
+                    return Some(ws);
+                }
             }
         }
         self.registry

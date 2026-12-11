@@ -17,9 +17,9 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchScope {
-    /// Default: searches the Workspace containing the currently open Editor file
-    /// (falling back to the active Directory Workspace when no file is open).
-    EditorWorkspace,
+    /// Default: searches the currently focused Workspace
+    /// (falling back to the active Editor's workspace or first Directory Workspace).
+    FocusedWorkspace,
     /// Searches across all Directory Workspaces in the registry.
     AllWorkspaces,
     /// Searches a specific Workspace by ID.
@@ -99,7 +99,7 @@ impl SearchPanel {
                         .iter()
                         .any(|w| w.id == id && w.has_directories());
                     if !exists {
-                        this.scope = SearchScope::EditorWorkspace;
+                        this.scope = SearchScope::FocusedWorkspace;
                     }
                 }
                 cx.notify();
@@ -114,7 +114,7 @@ impl SearchPanel {
             include_input,
             exclude_input,
             replace_input,
-            scope: SearchScope::EditorWorkspace,
+            scope: SearchScope::FocusedWorkspace,
             scope_menu_open: false,
             case_sensitive: false,
             whole_word: false,
@@ -132,19 +132,9 @@ impl SearchPanel {
     fn resolve_search_roots(&self, cx: &App) -> (String, Vec<PathBuf>) {
         let wb = self.workbench.read(cx);
         match self.scope {
-            SearchScope::EditorWorkspace => {
-                if let Some(ws) = wb.editor_workspace() {
-                    let prefix = if wb
-                        .active_editor_path
-                        .as_deref()
-                        .and_then(|p| wb.workspace_for_path(p))
-                        .is_some()
-                    {
-                        format!("Editor: {}", ws.name)
-                    } else {
-                        format!("Current: {}", ws.name)
-                    };
-                    (prefix, ws.roots.clone())
+            SearchScope::FocusedWorkspace => {
+                if let Some(ws) = wb.focused_directory_workspace() {
+                    (format!("Focused: {}", ws.name), ws.roots.clone())
                 } else if let Some(parent) = wb
                     .active_editor_path
                     .as_deref()
@@ -154,9 +144,9 @@ impl SearchPanel {
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("Folder");
-                    (format!("Editor: {name}"), vec![parent.to_path_buf()])
+                    (format!("Focused: {name}"), vec![parent.to_path_buf()])
                 } else {
-                    ("Editor (no folder)".into(), Vec::new())
+                    ("Focused (no folder)".into(), Vec::new())
                 }
             }
             SearchScope::AllWorkspaces => {
@@ -166,8 +156,8 @@ impl SearchPanel {
             SearchScope::Workspace(id) => {
                 if let Some(ws) = wb.registry.workspaces.iter().find(|w| w.id == id) {
                     (ws.name.clone(), ws.roots.clone())
-                } else if let Some(ws) = wb.editor_workspace() {
-                    (format!("Editor: {}", ws.name), ws.roots.clone())
+                } else if let Some(ws) = wb.focused_directory_workspace() {
+                    (format!("Focused: {}", ws.name), ws.roots.clone())
                 } else {
                     ("No folder".into(), Vec::new())
                 }
@@ -317,8 +307,8 @@ impl SearchPanel {
         }
         let theme = cx.theme();
         let wb = self.workbench.read(cx);
-        let editor_ws_name = wb
-            .editor_workspace()
+        let focused_ws_name = wb
+            .focused_directory_workspace()
             .map(|w| w.name.clone())
             .unwrap_or_else(|| "none".into());
         let dir_workspaces: Vec<(Uuid, String)> = wb
@@ -338,34 +328,34 @@ impl SearchPanel {
 
         let mut items: Vec<AnyElement> = Vec::new();
 
-        // Option 1: Editor Workspace (default)
-        let is_editor = self.scope == SearchScope::EditorWorkspace;
+        // Option 1: Focused Workspace (default)
+        let is_focused = self.scope == SearchScope::FocusedWorkspace;
         items.push(
             h_flex()
-                .id("srch-scope-opt-editor")
+                .id("srch-scope-opt-focused")
                 .px_2()
                 .py_1()
                 .gap_2()
                 .items_center()
                 .rounded_sm()
                 .cursor_pointer()
-                .bg(if is_editor { list_active } else { transparent_black() })
+                .bg(if is_focused { list_active } else { transparent_black() })
                 .hover(move |s| s.bg(list_active))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
-                        this.select_scope(SearchScope::EditorWorkspace, cx);
+                        this.select_scope(SearchScope::FocusedWorkspace, cx);
                     }),
                 )
-                .child(Icon::new(IconName::File).xsmall().text_color(muted))
+                .child(Icon::new(IconName::Folder).xsmall().text_color(muted))
                 .child(
                     div()
                         .flex_1()
                         .text_xs()
                         .text_color(fg)
                         .truncate()
-                        .child(format!("Editor Workspace ({editor_ws_name})")),
+                        .child(format!("Focused Workspace ({focused_ws_name})")),
                 )
                 .into_any_element(),
         );

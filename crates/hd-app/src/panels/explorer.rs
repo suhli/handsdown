@@ -327,16 +327,30 @@ impl ExplorerPanel {
         cx.notify();
     }
 
-    /// Purely toggles expand/collapse of a Directory Workspace in O(1) without triggering
-    /// heavy workspace-switch / watcher / Git side effects.
+    fn focus_workspace(&mut self, ws_id: Uuid, cx: &mut Context<Self>) {
+        self.workbench.update(cx, |wb, cx| {
+            wb.switch_workspace(ws_id, cx);
+        });
+    }
+
+    /// Focuses a Directory Workspace and toggles expand/collapse.
+    /// When clicking the workspace title row (`always_toggle == false`) on an unfocused
+    /// already-expanded workspace, focuses it without collapsing its tree.
     fn toggle_dir_workspace(
         &mut self,
         ws_id: Uuid,
         root: PathBuf,
         env: &WorkspaceEnv,
+        always_toggle: bool,
         cx: &mut Context<Self>,
     ) {
         let _span = PerfSpan::ui_with("explorer.toggle_workspace", root.display().to_string());
+        let was_active = self.workbench.read(cx).registry.active_workspace_id == Some(ws_id);
+        self.focus_workspace(ws_id, cx);
+        if !always_toggle && !was_active && self.expanded_workspaces.contains(&ws_id) {
+            cx.notify();
+            return;
+        }
         if self.expanded_workspaces.contains(&ws_id) {
             self.expanded_workspaces.remove(&ws_id);
         } else {
@@ -851,6 +865,9 @@ impl ExplorerPanel {
                                 } else {
                                     gpui_kit::transparent_black()
                                 })
+                                .when(is_active, |row| {
+                                    row.border_l_2().border_color(theme.primary)
+                                })
                                 .hover(|s| s.bg(theme.list_active.opacity(0.6)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
@@ -867,6 +884,7 @@ impl ExplorerPanel {
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        this.focus_workspace(ws_id, cx);
                                         this.context_menu = Some(ContextMenuState {
                                             position: ev.position,
                                             target: ContextTarget::TerminalWorkspace {
@@ -955,6 +973,9 @@ impl ExplorerPanel {
                                     .when(is_highlighted, |row| {
                                         row.border_1().border_color(theme.primary)
                                     })
+                                    .when(!is_highlighted && is_active, |row| {
+                                        row.border_l_2().border_color(theme.primary)
+                                    })
                                     .hover(|s| s.bg(theme.list_active.opacity(0.6)))
                                     .on_drag(DraggedTreePath(root_drag), move |_, _, _, cx| {
                                         let label = name_drag.clone();
@@ -966,6 +987,7 @@ impl ExplorerPanel {
                                             ws_id,
                                             root_click.clone(),
                                             &env_click,
+                                            false,
                                             cx,
                                         );
                                     }))
@@ -973,6 +995,7 @@ impl ExplorerPanel {
                                         MouseButton::Right,
                                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                             let _span = PerfSpan::ui("explorer.open_context_menu.dir_ws");
+                                            this.focus_workspace(ws_id, cx);
                                             this.context_menu = Some(ContextMenuState {
                                                 position: ev.position,
                                                 target: ContextTarget::DirectoryWorkspace {
@@ -1000,6 +1023,7 @@ impl ExplorerPanel {
                                                         ws_id,
                                                         root_chev.clone(),
                                                         &env_chev,
+                                                        true,
                                                         cx,
                                                     );
                                                 }),
@@ -1078,6 +1102,7 @@ impl ExplorerPanel {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.context_menu = None;
                                         this.selected_path = Some(p_click.clone());
+                                        this.focus_workspace(ws_id, cx);
                                         if is_dir {
                                             this.toggle_dir(p_click.clone(), &env_f, cx);
                                         } else {
@@ -1091,6 +1116,7 @@ impl ExplorerPanel {
                                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                             let _span = PerfSpan::ui("explorer.open_context_menu.entry");
                                             this.selected_path = Some(p_ctx.clone());
+                                            this.focus_workspace(ws_id, cx);
                                             let target = if is_dir {
                                                 ContextTarget::SubFolder {
                                                     workspace_id: ws_id,

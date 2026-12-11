@@ -308,7 +308,7 @@ impl WorkbenchView {
             let roots = self
                 .workbench
                 .read(cx)
-                .editor_workspace()
+                .focused_directory_workspace()
                 .map(|w| w.roots.clone())
                 .unwrap_or_else(|| self.workbench.read(cx).active_roots());
             let respect_gi = self.workbench.read(cx).config.search.respect_gitignore;
