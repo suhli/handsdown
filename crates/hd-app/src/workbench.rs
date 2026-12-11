@@ -11,7 +11,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
-use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -80,15 +79,11 @@ impl WorkbenchView {
         let focus_handle = cx.focus_handle();
         let workbench = cx.new(|_| WorkbenchModel::new(initial_root, boot_started));
 
-        // Apply configured theme and custom keybindings immediately
+        // Apply HandsDown modern layered theme and custom keybindings immediately
         let theme_pref = workbench.read(cx).config.appearance.theme;
         let kb_rules = workbench.read(cx).config.keybindings.clone();
         crate::actions::apply_config_keybindings(&kb_rules, cx);
-        match theme_pref {
-            ThemePreference::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
-            ThemePreference::Light => Theme::change(ThemeMode::Light, Some(window), cx),
-            ThemePreference::System => Theme::sync_system_appearance(Some(window), cx),
-        }
+        crate::ui::apply_handsdown_theme(theme_pref, Some(window), cx);
 
         let explorer = cx.new(|cx| ExplorerPanel::new(workbench.clone(), window, cx));
         let search = cx.new(|cx| SearchPanel::new(workbench.clone(), window, cx));
@@ -354,11 +349,7 @@ impl WorkbenchView {
             ThemePreference::Dark => ThemePreference::Light,
             ThemePreference::Light | ThemePreference::System => ThemePreference::Dark,
         };
-        match next {
-            ThemePreference::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
-            ThemePreference::Light => Theme::change(ThemeMode::Light, Some(window), cx),
-            ThemePreference::System => Theme::sync_system_appearance(Some(window), cx),
-        }
+        crate::ui::apply_handsdown_theme(next, Some(window), cx);
         self.workbench.update(cx, |wb, cx| {
             wb.config.appearance.theme = next;
             wb.save_config(cx);
@@ -617,7 +608,6 @@ impl WorkbenchView {
         if self.overlay == ActiveOverlay::None {
             return None;
         }
-        let bg = cx.theme().background;
         let border = cx.theme().border;
         let list_active = cx.theme().list_active;
         let muted_fg = cx.theme().muted_foreground;
@@ -915,21 +905,28 @@ impl WorkbenchView {
             }
         };
 
-        let header = match self.overlay {
-            ActiveOverlay::QuickOpen => "Quick Open (Ctrl+P)",
-            ActiveOverlay::CommandPalette => "Command Palette (Ctrl+Shift+P)",
-            ActiveOverlay::WorkspaceSwitcher => "Workspaces & Groups (Ctrl+Alt+W) — type name to filter or create",
-            ActiveOverlay::None => "",
+        let (header, header_icon) = match self.overlay {
+            ActiveOverlay::QuickOpen => ("Quick Open File", IconName::File),
+            ActiveOverlay::CommandPalette => ("Command Palette", IconName::Command),
+            ActiveOverlay::WorkspaceSwitcher => (
+                "Workspaces & Groups — filter or create",
+                IconName::Folders,
+            ),
+            ActiveOverlay::None => ("", IconName::Search),
         };
+        let popover_bg = cx.theme().popover;
+        let muted = cx.theme().muted_foreground;
+        let esc_cap = crate::ui::keycap_pills("esc", cx.theme());
+        let search_ic = crate::ui::search_icon(cx.theme());
 
         Some(
             div()
                 .absolute()
                 .inset_0()
-                .bg(gpui_kit::black().opacity(0.42))
+                .bg(gpui_kit::black().opacity(0.52))
                 .flex()
                 .justify_center()
-                .pt(px(64.0))
+                .pt(px(72.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -939,37 +936,54 @@ impl WorkbenchView {
                 )
                 .child(
                     v_flex()
-                        .w(px(600.0))
-                        .bg(bg)
+                        .w(px(620.0))
+                        .bg(popover_bg)
                         .border_1()
                         .border_color(border)
-                        .rounded_md()
+                        .rounded_xl()
                         .shadow_lg()
-                        .p_2()
+                        .p_3()
                         .gap_2()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             h_flex()
                                 .justify_between()
                                 .items_center()
+                                .px_1()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(header),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(Icon::new(header_icon).xsmall().text_color(muted))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(muted)
+                                                .child(header),
+                                        ),
                                 )
                                 .child(
-                                    Button::new("ov-close")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Esc")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.overlay = ActiveOverlay::None;
-                                            cx.notify();
-                                        })),
+                                    div()
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.overlay = ActiveOverlay::None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(esc_cap),
                                 ),
                         )
-                        .child(Input::new(&self.overlay_input).small())
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(search_ic)
+                                .child(div().flex_1().child(Input::new(&self.overlay_input).small())),
+                        )
+                        .child(div().h(px(1.0)).w_full().bg(border.opacity(0.6)))
                         .child(body),
                 )
                 .into_any_element(),
@@ -1127,30 +1141,53 @@ impl Render for WorkbenchView {
                 let set_active = self.active_main == MainViewTab::Settings;
                 let term_active = self.terminal_open;
                 let accent = theme.primary;
-                let active_bg = theme.list_active;
+                let active_pill_bg = accent.opacity(0.14);
+                let hover_pill_bg = theme.accent;
+                let muted_ic = theme.muted_foreground;
 
                 let act_wrap = |active: bool, btn: Button| {
                     h_flex()
                         .w_full()
-                        .h(px(34.0))
+                        .h(px(36.0))
+                        .px(px(6.0))
                         .justify_center()
                         .items_center()
                         .relative()
-                        .cursor_pointer()
-                        .bg(if active { active_bg } else { transparent_black() })
                         .when(active, |h| {
                             h.child(
                                 div()
                                     .absolute()
                                     .left_0()
-                                    .top(px(5.0))
-                                    .bottom(px(5.0))
+                                    .top(px(7.0))
+                                    .bottom(px(7.0))
                                     .w(px(2.5))
-                                    .rounded_r_sm()
+                                    .rounded_r_full()
                                     .bg(accent),
                             )
                         })
-                        .child(btn.cursor_pointer())
+                        .child(
+                            h_flex()
+                                .w(px(34.0))
+                                .h(px(32.0))
+                                .justify_center()
+                                .items_center()
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .bg(if active {
+                                    active_pill_bg
+                                } else {
+                                    transparent_black()
+                                })
+                                .hover(move |s| {
+                                    if active {
+                                        s.bg(active_pill_bg)
+                                    } else {
+                                        s.bg(hover_pill_bg)
+                                    }
+                                })
+                                .text_color(if active { accent } else { muted_ic })
+                                .child(btn.cursor_pointer()),
+                        )
                 };
 
                 let main_view: AnyElement = match self.active_main {
@@ -1200,7 +1237,7 @@ impl Render for WorkbenchView {
                     .overflow_hidden()
                     .child(
                         v_flex()
-                            .w(px(44.0))
+                            .w(px(crate::ui::ACTIVITY_BAR_WIDTH))
                             .h_full()
                             .py_2()
                             .gap_1()
@@ -1208,7 +1245,7 @@ impl Render for WorkbenchView {
                             .justify_between()
                             .bg(theme.tab_bar)
                             .border_r_1()
-                            .border_color(theme.border)
+                            .border_color(theme.border.opacity(0.75))
                             .child(
                                 v_flex()
                                     .w_full()
@@ -1358,65 +1395,115 @@ impl Render for WorkbenchView {
                     .child(div().flex_1().size_full().overflow_hidden().child(content_area))
             })
             .child(
-                // Compact Status Bar
+                // Modern Interactive Status Bar
                 h_flex()
                     .w_full()
-                    .h(px(24.0))
+                    .h(px(crate::ui::STATUS_BAR_HEIGHT))
                     .px_2()
                     .justify_between()
                     .items_center()
                     .bg(theme.tab_bar)
                     .border_t_1()
-                    .border_color(theme.border)
-                    .text_xs()
+                    .border_color(theme.border.opacity(0.75))
+                    .text_size(px(11.0))
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_2()
                             .items_center()
                             .child(
-                                Button::new("sb-ws")
-                                    .xsmall()
-                                    .ghost()
+                                h_flex()
+                                    .id("sb-ws-pill")
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .gap(px(5.0))
+                                    .items_center()
+                                    .rounded_md()
                                     .cursor_pointer()
-                                    .label(format!("{ws_name} [{env_badge}]"))
+                                    .bg(theme.primary.opacity(0.12))
+                                    .hover(|s| s.bg(theme.primary.opacity(0.20)))
                                     .on_click(cx.listener(|this, _, w, cx| {
                                         this.open_overlay(ActiveOverlay::WorkspaceSwitcher, w, cx);
-                                    })),
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Folder)
+                                            .xsmall()
+                                            .text_color(theme.primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child(ws_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.muted_foreground)
+                                            .child(env_badge),
+                                    ),
                             )
                             .child(
-                                Button::new("sb-git")
-                                    .xsmall()
-                                    .ghost()
+                                h_flex()
+                                    .id("sb-git-pill")
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .gap(px(4.0))
+                                    .items_center()
+                                    .rounded_md()
                                     .cursor_pointer()
-                                    .label(format!("⎇ {branch_badge}"))
-                                    .tooltip("Open Git Branches & Log Graph")
+                                    .hover(|s| s.bg(theme.accent))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_git_in_editor_tab(GitViewKind::LogGraph, cx);
-                                    })),
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::GitBranch)
+                                            .xsmall()
+                                            .text_color(theme.info),
+                                    )
+                                    .child(div().text_color(theme.foreground).child(branch_badge)),
                             )
-                            .child(div().text_color(theme.muted_foreground).child(status_msg)),
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(status_msg),
+                            ),
                     )
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_2()
                             .items_center()
                             .when(show_diag, |h| {
-                                h.child(
-                                    div()
-                                        .text_color(theme.info)
-                                        .child(format!(
-                                            "Boot {}ms • Dirs {} • Terms {}",
-                                            diag.startup_ms,
-                                            diag.dir_cache.entries,
-                                            diag.active_terminals
-                                        )),
-                                )
+                                h.child(crate::ui::pill_badge(
+                                    format!(
+                                        "Boot {}ms · {} dirs · {} terms",
+                                        diag.startup_ms,
+                                        diag.dir_cache.entries,
+                                        diag.active_terminals
+                                    ),
+                                    theme.info,
+                                    theme.info.opacity(0.12),
+                                ))
                             })
                             .when_some(file_info, |h, (meta, _, ln, col)| {
                                 h.child(
-                                    div()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("Ln {ln}, Col {col} • {meta}")),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded_md()
+                                                .bg(theme.secondary)
+                                                .text_color(theme.foreground)
+                                                .child(format!("Ln {ln}, Col {col}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(theme.muted_foreground)
+                                                .child(meta),
+                                        ),
                                 )
                             }),
                     ),

@@ -1,6 +1,7 @@
 use crate::panels::git_views::render_file_diff_body;
 use crate::perf_log::PerfSpan;
 use crate::state::{DiffTabSource, WorkbenchEvent, WorkbenchModel};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -3351,26 +3352,22 @@ impl Render for GitPanel {
             .text_color(theme.foreground)
             .child(
                 h_flex()
-                    .px_2()
-                    .h(px(32.0))
+                    .px_3()
+                    .h(px(crate::ui::HEADER_HEIGHT))
                     .justify_between()
                     .items_center()
                     .bg(theme.tab_bar)
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(theme.border.opacity(0.75))
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
+                        crate::ui::segmented_track(theme)
                             .child(
                                 Button::new("git-tab-chg")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.sub_tab == GitSubTab::Changes {
-                                        "[Changes]"
-                                    } else {
-                                        "Changes"
-                                    })
+                                    .when(self.sub_tab == GitSubTab::Changes, |b| b.primary())
+                                    .when(self.sub_tab != GitSubTab::Changes, |b| b.ghost())
+                                    .label("Changes")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sub_tab = GitSubTab::Changes;
                                         cx.notify();
@@ -3380,11 +3377,9 @@ impl Render for GitPanel {
                                 Button::new("git-tab-log")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.sub_tab == GitSubTab::LogGraph {
-                                        "[Log / Graph]"
-                                    } else {
-                                        "Log / Graph"
-                                    })
+                                    .when(self.sub_tab == GitSubTab::LogGraph, |b| b.primary())
+                                    .when(self.sub_tab != GitSubTab::LogGraph, |b| b.ghost())
+                                    .label("Log & Graph")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sub_tab = GitSubTab::LogGraph;
                                         if this.dirty_log || this.graph_rows.is_empty() {
@@ -3397,11 +3392,9 @@ impl Render for GitPanel {
                                 Button::new("git-tab-rev")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.sub_tab == GitSubTab::Review {
-                                        "[Agent Review]"
-                                    } else {
-                                        "Agent Review"
-                                    })
+                                    .when(self.sub_tab == GitSubTab::Review, |b| b.primary())
+                                    .when(self.sub_tab != GitSubTab::Review, |b| b.ghost())
+                                    .label("Agent Review")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sub_tab = GitSubTab::Review;
                                         this.refresh_review(cx);
@@ -3411,11 +3404,9 @@ impl Render for GitPanel {
                                 Button::new("git-tab-cf")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.sub_tab == GitSubTab::Conflicts {
-                                        format!("[Conflicts ({conflict_count})]")
-                                    } else {
-                                        format!("Conflicts ({conflict_count})")
-                                    })
+                                    .when(self.sub_tab == GitSubTab::Conflicts, |b| b.primary())
+                                    .when(self.sub_tab != GitSubTab::Conflicts, |b| b.ghost())
+                                    .label(format!("Conflicts ({conflict_count})"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sub_tab = GitSubTab::Conflicts;
                                         cx.notify();
@@ -3425,11 +3416,9 @@ impl Render for GitPanel {
                                 Button::new("git-tab-rb")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.sub_tab == GitSubTab::InteractiveRebase {
-                                        "[Rebase]"
-                                    } else {
-                                        "Rebase"
-                                    })
+                                    .when(self.sub_tab == GitSubTab::InteractiveRebase, |b| b.primary())
+                                    .when(self.sub_tab != GitSubTab::InteractiveRebase, |b| b.ghost())
+                                    .label("Rebase")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sub_tab = GitSubTab::InteractiveRebase;
                                         if this.rebase_plan.is_empty() {
@@ -3442,11 +3431,9 @@ impl Render for GitPanel {
                                 Button::new("git-tab-tools")
                                     .xsmall()
                                     .cursor_pointer()
-                                    .label(if self.sub_tab == GitSubTab::Tools {
-                                        "[Stash/Shelf/WT]"
-                                    } else {
-                                        "Stash/Shelf/WT"
-                                    })
+                                    .when(self.sub_tab == GitSubTab::Tools, |b| b.primary())
+                                    .when(self.sub_tab != GitSubTab::Tools, |b| b.ghost())
+                                    .label("Stash / Shelf / WT")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sub_tab = GitSubTab::Tools;
                                         this.refresh_tools(cx);
@@ -3457,38 +3444,30 @@ impl Render for GitPanel {
                         h_flex()
                             .gap_1()
                             .items_center()
+                            .child(crate::ui::pill_badge(
+                                branch_badge,
+                                theme.info,
+                                theme.info.opacity(0.14),
+                            ))
                             .child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_sm()
-                                    .bg(theme.secondary)
-                                    .text_xs()
-                                    .child(branch_badge),
+                                crate::ui::icon_btn(
+                                    "git-fetch",
+                                    IconName::ArrowDownToLine,
+                                    "Fetch",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_git_action(
+                                        "git.fetch",
+                                        |repo| {
+                                            repo.fetch(None)?;
+                                            Ok("Fetch completed".into())
+                                        },
+                                        cx,
+                                    );
+                                })),
                             )
                             .child(
-                                Button::new("git-fetch")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Fetch")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_git_action(
-                                            "git.fetch",
-                                            |repo| {
-                                                repo.fetch(None)?;
-                                                Ok("Fetch completed".into())
-                                            },
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("git-pull")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Pull")
+                                crate::ui::icon_btn("git-pull", IconName::ArrowDown, "Pull")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_git_action(
                                             "git.pull",
@@ -3501,11 +3480,7 @@ impl Render for GitPanel {
                                     })),
                             )
                             .child(
-                                Button::new("git-push")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Push")
+                                crate::ui::icon_btn("git-push", IconName::ArrowUp, "Push")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_git_action(
                                             "git.push",
@@ -3518,14 +3493,14 @@ impl Render for GitPanel {
                                     })),
                             )
                             .child(
-                                Button::new("git-refresh")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("↻")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_all(cx);
-                                    })),
+                                crate::ui::icon_btn(
+                                    "git-refresh",
+                                    IconName::RefreshCw,
+                                    "Refresh Git Status",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_all(cx);
+                                })),
                             ),
                     ),
             )

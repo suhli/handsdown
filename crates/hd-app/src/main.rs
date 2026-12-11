@@ -4,6 +4,7 @@ mod actions;
 mod panels;
 mod perf_log;
 mod state;
+mod ui;
 mod workbench;
 
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};

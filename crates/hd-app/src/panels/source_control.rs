@@ -475,47 +475,32 @@ impl Render for SourceControlPanel {
             .map(str::to_string)
             .unwrap_or_default();
 
-        let header = h_flex()
-            .px_2()
-            .py_1()
-            .justify_between()
-            .items_center()
-            .bg(theme.tab_bar)
-            .border_b_1()
-            .border_color(theme.border)
+        let header = crate::ui::panel_header(theme)
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap_2()
                     .items_center()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child({
-                                let ws_name = self
-                                    .workbench
-                                    .read(cx)
-                                    .active_workspace()
-                                    .map(|w| w.name.clone());
-                                match ws_name {
-                                    Some(name) => format!("SOURCE CONTROL · {name}"),
-                                    None => "SOURCE CONTROL".into(),
-                                }
-                            }),
-                    )
+                    .child(crate::ui::panel_header_title(
+                        {
+                            let ws_name = self
+                                .workbench
+                                .read(cx)
+                                .active_workspace()
+                                .map(|w| w.name.clone());
+                            match ws_name {
+                                Some(name) => format!("SOURCE CONTROL · {name}"),
+                                None => "SOURCE CONTROL".into(),
+                            }
+                        },
+                        theme,
+                    ))
                     .when(self.is_valid_repo, |h| {
-                        h.child(
-                            div()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(theme.secondary)
-                                .text_xs()
-                                .text_color(theme.info)
-                                .truncate()
-                                .child(format!("⎇ {}", self.branch_summary())),
-                        )
+                        h.child(crate::ui::pill_badge(
+                            self.branch_summary(),
+                            theme.info,
+                            theme.info.opacity(0.14),
+                        ))
                     }),
             )
             .child(
@@ -523,42 +508,35 @@ impl Render for SourceControlPanel {
                     .gap(px(2.0))
                     .items_center()
                     .child(
-                        Button::new("sc-refresh")
-                            .xsmall()
-                            .ghost()
-                            .cursor_pointer()
-                            .label("↻")
-                            .tooltip("Refresh Status & Stashes")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh(cx);
-                            })),
+                        crate::ui::icon_btn(
+                            "sc-refresh",
+                            IconName::RefreshCw,
+                            "Refresh Status & Stashes",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh(cx);
+                        })),
                     )
                     .when(self.is_valid_repo, |h| {
                         h.child(
-                            Button::new("sc-fetch")
-                                .xsmall()
-                                .ghost()
-                                .cursor_pointer()
-                                .label("⤓")
-                                .tooltip("Fetch All")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_git_op(
-                                        "sc.fetch",
-                                        |repo| {
-                                            repo.fetch(None)?;
-                                            Ok("Fetch completed".into())
-                                        },
-                                        cx,
-                                    );
-                                })),
+                            crate::ui::icon_btn(
+                                "sc-fetch",
+                                IconName::ArrowDownToLine,
+                                "Fetch All",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_git_op(
+                                    "sc.fetch",
+                                    |repo| {
+                                        repo.fetch(None)?;
+                                        Ok("Fetch completed".into())
+                                    },
+                                    cx,
+                                );
+                            })),
                         )
                         .child(
-                            Button::new("sc-pull")
-                                .xsmall()
-                                .ghost()
-                                .cursor_pointer()
-                                .label("↓")
-                                .tooltip("Pull")
+                            crate::ui::icon_btn("sc-pull", IconName::ArrowDown, "Pull")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.run_git_op(
                                         "sc.pull",
@@ -571,12 +549,7 @@ impl Render for SourceControlPanel {
                                 })),
                         )
                         .child(
-                            Button::new("sc-push")
-                                .xsmall()
-                                .ghost()
-                                .cursor_pointer()
-                                .label("↑")
-                                .tooltip("Push")
+                            crate::ui::icon_btn("sc-push", IconName::ArrowUp, "Push")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.run_git_op(
                                         "sc.push",

@@ -1068,7 +1068,6 @@ impl TerminalPanel {
 
         let has_selection = session.selected_text().is_some();
         let theme = cx.theme();
-        let bg_col = theme.background;
         let border_col = theme.border;
         let fg_col = theme.foreground;
         let muted_col = theme.muted_foreground;
@@ -1287,17 +1286,7 @@ impl TerminalPanel {
         ];
 
         let viewport = window.viewport_size();
-        let panel = v_flex()
-            .id("term-ctx-panel")
-            .w(px(MENU_W))
-            .p_1()
-            .gap(px(1.0))
-            .rounded_md()
-            .bg(bg_col)
-            .border_1()
-            .border_color(border_col)
-            .shadow_lg()
-            .occlude()
+        let panel = crate::ui::floating_menu_shell("term-ctx-panel", MENU_W, theme)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .children(items);
@@ -1399,8 +1388,8 @@ impl TerminalPanel {
             .map(|g| g.display_offset)
             .unwrap_or(0);
 
-        let bg_default: Hsla = rgb(0x111318).into();
-        let fg_default: Hsla = rgb(0xe4e8f0).into();
+        let bg_default: Hsla = rgb(0x0d1017).into();
+        let fg_default: Hsla = rgb(0xe6ecf5).into();
         let split_border = cx.theme().border;
         let pill_bg = cx.theme().secondary;
         let pill_fg = cx.theme().foreground;
@@ -2366,19 +2355,20 @@ impl Render for TerminalPanel {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
+                // Modern Pill Tab Bar + Compact Lucide Icon Action Cluster
                 h_flex()
                     .w_full()
-                    .h(px(30.0))
-                    .px_1()
-                    .gap_1()
+                    .h(px(crate::ui::HEADER_HEIGHT))
+                    .px(px(6.0))
+                    .gap_2()
                     .bg(theme.tab_bar)
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(theme.border.opacity(0.75))
                     .items_center()
                     .justify_between()
                     .child(
                         h_flex()
-                            .gap_1()
+                            .gap(px(3.0))
                             .items_center()
                             .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
                                 let active = ix == self.active_tab;
@@ -2391,15 +2381,30 @@ impl Render for TerminalPanel {
                                             .unwrap_or_else(|| p.session.title())
                                     })
                                     .unwrap_or_else(|| "Terminal".into());
+                                let hover_bg = theme.list_hover;
                                 h_flex()
                                     .id(("term-tab", ix))
-                                    .px_2()
-                                    .h(px(24.0))
-                                    .gap_1()
-                                    .rounded_sm()
+                                    .px(px(8.0))
+                                    .h(px(26.0))
+                                    .gap(px(5.0))
+                                    .rounded_md()
                                     .items_center()
                                     .cursor_pointer()
-                                    .bg(if active { theme.tab_active } else { theme.tab_bar })
+                                    .bg(if active {
+                                        theme.tab_active
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .when(active, |t| {
+                                        t.border_1().border_color(theme.border.opacity(0.85))
+                                    })
+                                    .hover(move |s| {
+                                        if active {
+                                            s
+                                        } else {
+                                            s.bg(hover_bg)
+                                        }
+                                    })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.active_tab = ix;
                                         window.focus(&this.focus_handle, cx);
@@ -2412,13 +2417,36 @@ impl Render for TerminalPanel {
                                             this.close_tab(ix, cx);
                                         }),
                                     )
-                                    .child(div().text_xs().child(title))
+                                    .child(
+                                        Icon::new(IconName::Terminal).xsmall().text_color(
+                                            if active {
+                                                theme.primary
+                                            } else {
+                                                theme.muted_foreground
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if active {
+                                                theme.tab_active_foreground
+                                            } else {
+                                                theme.tab_foreground
+                                            })
+                                            .child(title),
+                                    )
                                     .child(
                                         Button::new(("term-tab-ren", ix))
                                             .xsmall()
                                             .ghost()
                                             .cursor_pointer()
-                                            .label("✎")
+                                            .icon(IconName::Pencil)
                                             .tooltip("Rename terminal tab")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.renaming_tab = Some(ix);
@@ -2432,7 +2460,7 @@ impl Render for TerminalPanel {
                                             .xsmall()
                                             .ghost()
                                             .cursor_pointer()
-                                            .label("×")
+                                            .icon(IconName::X)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.close_tab(ix, cx);
                                             })),
@@ -2440,7 +2468,12 @@ impl Render for TerminalPanel {
                             }))
                             .child(
                                 h_flex()
+                                    .ml(px(2.0))
                                     .items_center()
+                                    .rounded_md()
+                                    .bg(theme.secondary.opacity(0.6))
+                                    .border_1()
+                                    .border_color(theme.border.opacity(0.75))
                                     .child(
                                         Button::new("term-new-default")
                                             .xsmall()
@@ -2469,96 +2502,16 @@ impl Render for TerminalPanel {
                     )
                     .child(
                         h_flex()
-                            .gap_1()
+                            .gap(px(2.0))
                             .items_center()
-                            .child(
-                                Button::new("term-split-h")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Split H")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.split_active_tab(SplitLayout::Horizontal, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("term-split-v")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Split V")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.split_active_tab(SplitLayout::Vertical, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("term-clr-scr")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Cls")
-                                    .tooltip("Clear Screen only")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(s) = this.active_session() {
-                                            s.clear_screen();
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child({
-                                let clear_buf_tip = {
-                                    let wb = self.workbench.read(cx);
-                                    let spec = wb.config.keybinding_for("terminal.clear_buffer").unwrap_or(
-                                        if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-shift-k" }
-                                    );
-                                    format!(
-                                        "{}: Clear Screen, Scrollback & Saved Snapshot (adapts to PowerShell/CMD/WSL/Bash)",
-                                        format_keystroke_display(spec)
-                                    )
-                                };
-                                Button::new("term-clear-buf")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Clear Buf")
-                                    .tooltip(clear_buf_tip)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_active_buffer(cx);
-                                    }))
-                            })
-                            .child(
-                                Button::new("term-reset")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Reset")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(s) = this.active_session() {
-                                            s.reset_terminal();
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("term-restart")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Restart")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(s) = this.active_session() {
-                                            let _ = s.restart_shell();
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
                             .child(
                                 Button::new("term-find")
                                     .xsmall()
-                                    .ghost()
                                     .cursor_pointer()
-                                    .label("Find")
-                                    .tooltip("Ctrl+Shift+F: Search scrollback with highlights")
+                                    .when(self.show_search, |b| b.primary())
+                                    .when(!self.show_search, |b| b.ghost())
+                                    .icon(IconName::Search)
+                                    .tooltip("Find in Scrollback (Ctrl+Shift+F)")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if this.show_search {
                                             this.close_search(window, cx);
@@ -2568,17 +2521,70 @@ impl Render for TerminalPanel {
                                     })),
                             )
                             .child(
-                                Button::new("term-snap")
-                                    .xsmall()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .label("Save Snap")
-                                    .tooltip("Save reflow-preserving terminal snapshot")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_all_snapshots(cx);
-                                        this.notice = Some("Saved terminal snapshots".into());
+                                crate::ui::icon_btn(
+                                    "term-split-h",
+                                    IconName::Columns2,
+                                    "Split Horizontally",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.split_active_tab(SplitLayout::Horizontal, cx);
+                                })),
+                            )
+                            .child(
+                                crate::ui::icon_btn(
+                                    "term-split-v",
+                                    IconName::Rows2,
+                                    "Split Vertically",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.split_active_tab(SplitLayout::Vertical, cx);
+                                })),
+                            )
+                            .child(crate::ui::toolbar_divider(theme))
+                            .child({
+                                let clear_buf_tip = {
+                                    let wb = self.workbench.read(cx);
+                                    let spec = wb.config.keybinding_for("terminal.clear_buffer").unwrap_or(
+                                        if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-shift-k" }
+                                    );
+                                    format!(
+                                        "Clear Buffer & Snapshot ({}) — adapts to PowerShell/CMD/WSL/Bash",
+                                        format_keystroke_display(spec)
+                                    )
+                                };
+                                crate::ui::icon_btn(
+                                    "term-clear-buf",
+                                    IconName::Eraser,
+                                    clear_buf_tip,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_active_buffer(cx);
+                                }))
+                            })
+                            .child(
+                                crate::ui::icon_btn(
+                                    "term-restart",
+                                    IconName::RotateCcw,
+                                    "Restart Shell (more actions in right-click menu)",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(s) = this.active_session() {
+                                        let _ = s.restart_shell();
                                         cx.notify();
-                                    })),
+                                    }
+                                })),
+                            )
+                            .child(
+                                crate::ui::icon_btn(
+                                    "term-snap",
+                                    IconName::Camera,
+                                    "Save reflow-preserving terminal snapshot",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_all_snapshots(cx);
+                                    this.notice = Some("Saved terminal snapshots".into());
+                                    cx.notify();
+                                })),
                             ),
                     ),
             )
@@ -2637,44 +2643,39 @@ impl Render for TerminalPanel {
                                 })),
                         )
                         .child(
-                            Button::new("term-search-prev")
-                                .xsmall()
-                                .ghost()
-                                .cursor_pointer()
-                                .label("▲")
-                                .tooltip("Previous (older) match")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.jump_search_hit(-1, cx);
-                                })),
+                            crate::ui::icon_btn(
+                                "term-search-prev",
+                                IconName::ChevronUp,
+                                "Previous (older) match",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.jump_search_hit(-1, cx);
+                            })),
                         )
                         .child(
-                            Button::new("term-search-next")
-                                .xsmall()
-                                .ghost()
-                                .cursor_pointer()
-                                .label("▼")
-                                .tooltip("Next (newer) match")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.jump_search_hit(1, cx);
-                                })),
+                            crate::ui::icon_btn(
+                                "term-search-next",
+                                IconName::ChevronDown,
+                                "Next (newer) match",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.jump_search_hit(1, cx);
+                            })),
                         )
+                        .child(crate::ui::pill_badge(
+                            search_count_label,
+                            theme.muted_foreground,
+                            theme.tab_bar,
+                        ))
                         .child(
-                            div()
-                                .px_1()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(search_count_label),
-                        )
-                        .child(
-                            Button::new("term-search-close")
-                                .xsmall()
-                                .ghost()
-                                .cursor_pointer()
-                                .label("×")
-                                .tooltip("Close search (Esc)")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_search(window, cx);
-                                })),
+                            crate::ui::icon_btn(
+                                "term-search-close",
+                                IconName::X,
+                                "Close search (Esc)",
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_search(window, cx);
+                            })),
                         ),
                 )
             })

@@ -323,7 +323,6 @@ impl SearchPanel {
         let list_active = theme.list_active;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
-        let bg = theme.background;
         let border = theme.border;
 
         let mut items: Vec<AnyElement> = Vec::new();
@@ -448,15 +447,15 @@ impl SearchPanel {
                     v_flex()
                         .id("srch-scope-menu")
                         .absolute()
-                        .top(px(62.0))
+                        .top(px(102.0))
                         .left(px(8.0))
                         .right(px(8.0))
                         .max_h(px(260.0))
                         .overflow_y_scroll()
-                        .p_1()
+                        .p(px(5.0))
                         .gap(px(2.0))
-                        .rounded_md()
-                        .bg(bg)
+                        .rounded_lg()
+                        .bg(theme.popover)
                         .border_1()
                         .border_color(border)
                         .shadow_lg()
@@ -470,6 +469,10 @@ impl SearchPanel {
 
 impl Render for SearchPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (scope_label, active_search_roots) = self.resolve_search_roots(cx);
+        let is_all_scope = self.scope == SearchScope::AllWorkspaces;
+        let dropdown = self.render_scope_dropdown(cx);
+
         let theme = cx.theme();
         let bg_sidebar = theme.sidebar;
         let fg = theme.foreground;
@@ -479,10 +482,6 @@ impl Render for SearchPanel {
         let list_active = theme.list_active;
         let danger = theme.danger;
         let success = theme.success;
-
-        let (scope_label, active_search_roots) = self.resolve_search_roots(cx);
-        let is_all_scope = self.scope == SearchScope::AllWorkspaces;
-        let dropdown = self.render_scope_dropdown(cx);
 
         // Precompute display labels for result groups without holding `wb` read lock across closures
         let group_labels: Vec<String> = {
@@ -522,14 +521,19 @@ impl Render for SearchPanel {
             .bg(bg_sidebar)
             .text_color(fg)
             .child(
+                crate::ui::panel_header(theme)
+                    .child(crate::ui::panel_header_title("SEARCH", theme)),
+            )
+            .child(
                 v_flex()
                     .p_2()
-                    .gap_1()
+                    .gap(px(6.0))
                     .border_b_1()
-                    .border_color(border)
+                    .border_color(border.opacity(0.75))
                     .child(
                         h_flex()
                             .gap_1()
+                            .items_center()
                             .child(div().flex_1().child(Input::new(&self.query_input).small()))
                             .child(
                                 Button::new("srch-go")
@@ -552,14 +556,14 @@ impl Render for SearchPanel {
                             .id("srch-scope-trigger")
                             .w_full()
                             .px_2()
-                            .py(px(3.0))
+                            .py(px(4.0))
                             .gap_1()
                             .items_center()
                             .justify_between()
-                            .rounded_sm()
-                            .bg(secondary.opacity(0.6))
+                            .rounded_md()
+                            .bg(secondary.opacity(0.75))
                             .border_1()
-                            .border_color(border)
+                            .border_color(border.opacity(0.85))
                             .cursor_pointer()
                             .hover(move |s| s.bg(list_active))
                             .on_click(cx.listener(|this, _, _, cx| {

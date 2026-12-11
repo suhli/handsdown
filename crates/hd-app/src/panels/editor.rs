@@ -1165,7 +1165,6 @@ impl EditorPanel {
         const MENU_W: f32 = 248.0;
         const EDGE_MARGIN: f32 = 8.0;
 
-        let bg_col = cx.theme().background;
         let border_col = cx.theme().border;
         let fg_col = cx.theme().foreground;
         let muted_col = cx.theme().muted_foreground;
@@ -1333,10 +1332,10 @@ impl EditorPanel {
         v_flex()
             .id(SharedString::from(format!("ed-ctx-panel-{menu_id}")))
             .w(px(MENU_W))
-            .p_1()
-            .gap(px(1.0))
-            .rounded_md()
-            .bg(bg_col)
+            .p(px(5.0))
+            .gap(px(2.0))
+            .rounded_lg()
+            .bg(cx.theme().popover)
             .border_1()
             .border_color(border_col)
             .shadow_lg()
@@ -1663,19 +1662,22 @@ impl Render for EditorPanel {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
-                // Tab bar + Editor actions
+                // Modern Pill Tab Bar + Compact Icon Toolbar
                 h_flex()
                     .w_full()
-                    .h(px(30.0))
+                    .h(px(crate::ui::HEADER_HEIGHT))
+                    .px(px(6.0))
+                    .gap_2()
                     .bg(theme.tab_bar)
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(theme.border.opacity(0.75))
                     .items_center()
                     .justify_between()
                     .child(
                         h_flex()
                             .id("editor-tabs-strip")
                             .flex_1()
+                            .gap(px(3.0))
                             .overflow_x_scroll()
                             .items_center()
                             .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
@@ -1689,34 +1691,47 @@ impl Render for EditorPanel {
                                         ..
                                     }
                                 );
-                                let label = if conflict {
-                                    format!("⚠ {}", tab.title)
-                                } else if dirty {
-                                    format!("● {}", tab.title)
-                                } else {
-                                    tab.title.clone()
-                                };
-                                let tab_icon: Option<IconName> = match &tab.body {
-                                    TabBody::Diff(_) => Some(IconName::GitCompare),
+                                let tab_icon: IconName = match &tab.body {
+                                    TabBody::Diff(_) => IconName::GitCompare,
                                     TabBody::GitHistory(_)
                                     | TabBody::GitBlame(_)
                                     | TabBody::LineHistory(_)
-                                    | TabBody::GitWorkbench(_) => Some(IconName::GitBranch),
-                                    _ => None,
+                                    | TabBody::GitWorkbench(_) => IconName::GitBranch,
+                                    _ => IconName::FileCode,
                                 };
+                                let icon_color = match &tab.body {
+                                    TabBody::Diff(_)
+                                    | TabBody::GitHistory(_)
+                                    | TabBody::GitBlame(_)
+                                    | TabBody::LineHistory(_)
+                                    | TabBody::GitWorkbench(_) => theme.info,
+                                    _ if selected => theme.primary,
+                                    _ => theme.muted_foreground,
+                                };
+                                let hover_bg = theme.list_hover;
                                 h_flex()
                                     .id(("ed-tab", ix))
-                                    .px_2()
-                                    .h(px(29.0))
-                                    .gap_1()
+                                    .relative()
+                                    .px(px(9.0))
+                                    .h(px(27.0))
+                                    .gap(px(6.0))
+                                    .rounded_md()
                                     .items_center()
                                     .cursor_pointer()
-                                    .border_r_1()
-                                    .border_color(theme.border)
                                     .bg(if selected {
                                         theme.tab_active
                                     } else {
-                                        theme.tab_bar
+                                        transparent_black()
+                                    })
+                                    .when(selected, |t| {
+                                        t.border_1().border_color(theme.border.opacity(0.85))
+                                    })
+                                    .hover(move |s| {
+                                        if selected {
+                                            s
+                                        } else {
+                                            s.bg(hover_bg)
+                                        }
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.active_index = Some(ix);
@@ -1730,16 +1745,46 @@ impl Render for EditorPanel {
                                             this.close_tab(ix, cx);
                                         }),
                                     )
-                                    .when_some(tab_icon, |h, icon| {
-                                        h.child(Icon::new(icon).xsmall().text_color(theme.info))
+                                    .child(Icon::new(tab_icon).xsmall().text_color(icon_color))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if selected {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if selected {
+                                                theme.tab_active_foreground
+                                            } else {
+                                                theme.tab_foreground
+                                            })
+                                            .child(tab.title.clone()),
+                                    )
+                                    .when(conflict, |h| {
+                                        h.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(theme.warning),
+                                        )
                                     })
-                                    .child(div().text_xs().child(label))
+                                    .when(!conflict && dirty, |h| {
+                                        h.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(theme.primary),
+                                        )
+                                    })
                                     .child(
                                         Button::new(("ed-tab-close", ix))
                                             .xsmall()
                                             .ghost()
                                             .cursor_pointer()
-                                            .label("×")
+                                            .icon(IconName::X)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.close_tab(ix, cx);
                                             })),
@@ -1749,47 +1794,47 @@ impl Render for EditorPanel {
                     .when(is_code_or_large, |h| {
                         h.child(
                             h_flex()
-                                .px_1()
-                                .gap_1()
+                                .gap(px(2.0))
                                 .items_center()
                                 .child(
-                                    Button::new("ed-save")
-                                        .xsmall()
-                                        .ghost()
-                                        .cursor_pointer()
-                                        .label("Save")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_active(false, cx);
-                                        })),
+                                    crate::ui::icon_btn(
+                                        "ed-save",
+                                        IconName::Save,
+                                        "Save File (Ctrl+S)",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_active(false, cx);
+                                    })),
                                 )
                                 .child(
-                                    Button::new("ed-fmt")
-                                        .xsmall()
-                                        .ghost()
-                                        .cursor_pointer()
-                                        .label("Fmt")
-                                        .tooltip("Format Document via configured external formatter")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.format_active(window, cx);
-                                        })),
+                                    crate::ui::icon_btn(
+                                        "ed-fmt",
+                                        IconName::WandSparkles,
+                                        "Format Document (Shift+Alt+F)",
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.format_active(window, cx);
+                                    })),
                                 )
+                                .child(crate::ui::toolbar_divider(theme))
                                 .child(
-                                    Button::new("ed-goto")
-                                        .xsmall()
-                                        .ghost()
-                                        .cursor_pointer()
-                                        .label(":Line")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_goto_bar(window, cx);
-                                        })),
+                                    crate::ui::icon_btn(
+                                        "ed-goto",
+                                        IconName::Hash,
+                                        "Go to Line (Ctrl+G)",
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_goto_bar(window, cx);
+                                    })),
                                 )
                                 .child(
                                     Button::new("ed-outline")
                                         .xsmall()
-                                        .ghost()
                                         .cursor_pointer()
-                                        .label(if self.show_outline { "[Outline]" } else { "Outline" })
-                                        .tooltip("On-demand Symbol Outline for current file")
+                                        .when(self.show_outline, |b| b.primary())
+                                        .when(!self.show_outline, |b| b.ghost())
+                                        .icon(IconName::ListTree)
+                                        .tooltip("Toggle Symbol Outline")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_outline = !this.show_outline;
                                             if this.show_outline {
@@ -1799,26 +1844,24 @@ impl Render for EditorPanel {
                                         })),
                                 )
                                 .child(
-                                    Button::new("ed-blame")
-                                        .xsmall()
-                                        .ghost()
-                                        .cursor_pointer()
-                                        .label("Blame")
-                                        .tooltip("Annotate with Git Blame")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_blame_for_active(cx);
-                                        })),
+                                    crate::ui::icon_btn(
+                                        "ed-blame",
+                                        IconName::GitCommitHorizontal,
+                                        "Annotate with Git Blame",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_blame_for_active(cx);
+                                    })),
                                 )
                                 .child(
-                                    Button::new("ed-copy-ref")
-                                        .xsmall()
-                                        .ghost()
-                                        .cursor_pointer()
-                                        .label("Copy Ref")
-                                        .tooltip("Copy path:line:col")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.copy_active_file_ref(cx);
-                                        })),
+                                    crate::ui::icon_btn(
+                                        "ed-copy-ref",
+                                        IconName::Copy,
+                                        "Copy path:line:col reference",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_active_file_ref(cx);
+                                    })),
                                 ),
                         )
                     }),
@@ -1901,18 +1944,81 @@ impl Render for EditorPanel {
                     .flex_1()
                     .items_center()
                     .justify_center()
-                    .gap_2()
+                    .p_6()
                     .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("HandsDown Workbench"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Ctrl+P Quick Open • Ctrl+Shift+F Global Search • Ctrl+Shift+P Command Palette • Ctrl+` Terminal"),
+                        v_flex()
+                            .w(px(400.0))
+                            .p_5()
+                            .gap_4()
+                            .rounded_xl()
+                            .bg(theme.sidebar)
+                            .border_1()
+                            .border_color(theme.border.opacity(0.8))
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .w(px(26.0))
+                                                    .h(px(26.0))
+                                                    .rounded_lg()
+                                                    .bg(theme.primary.opacity(0.16))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        Icon::new(IconName::Braces)
+                                                            .small()
+                                                            .text_color(theme.primary),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child("HandsDown"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Native Rust + GPUI workbench for code, Git & terminal"),
+                                    ),
+                            )
+                            .child(div().h(px(1.0)).w_full().bg(theme.border.opacity(0.6)))
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .children(
+                                        [
+                                            ("Quick Open File", "ctrl-p"),
+                                            ("Global Search", "ctrl-shift-f"),
+                                            ("Command Palette", "ctrl-shift-p"),
+                                            ("Toggle Terminal", "ctrl-`"),
+                                            ("Switch Workspace", "ctrl-alt-w"),
+                                        ]
+                                        .into_iter()
+                                        .map(|(label, ks)| {
+                                            h_flex()
+                                                .w_full()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(label),
+                                                )
+                                                .child(crate::ui::keycap_pills(ks, theme))
+                                        }),
+                                    ),
+                            ),
                     )
                     .into_any_element(),
                 Some(tab) => match &tab.body {

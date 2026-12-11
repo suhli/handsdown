@@ -1198,7 +1198,6 @@ impl ExplorerPanel {
         const MENU_W: f32 = 224.0;
         const EDGE_MARGIN: f32 = 8.0;
 
-        let bg_col = cx.theme().background;
         let border_col = cx.theme().border;
         let fg_col = cx.theme().foreground;
         let muted_col = cx.theme().muted_foreground;
@@ -1371,10 +1370,10 @@ impl ExplorerPanel {
         v_flex()
             .id(SharedString::from(format!("ctx-panel-{menu_id}")))
             .w(px(MENU_W))
-            .p_1()
-            .gap(px(1.0))
-            .rounded_md()
-            .bg(bg_col)
+            .p(px(5.0))
+            .gap(px(2.0))
+            .rounded_lg()
+            .bg(cx.theme().popover)
             .border_1()
             .border_color(border_col)
             .shadow_lg()
@@ -2391,16 +2390,18 @@ impl Render for ExplorerPanel {
             .text_color(fg)
             .child(
                 h_flex()
-                    .px_2()
-                    .py_1()
+                    .w_full()
+                    .h(px(crate::ui::HEADER_HEIGHT))
+                    .px_3()
                     .justify_between()
                     .items_center()
                     .border_b_1()
-                    .border_color(border)
+                    .border_color(border.opacity(0.75))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted_fg)
                             .child("WORKSPACES"),
                     )
                     .child(

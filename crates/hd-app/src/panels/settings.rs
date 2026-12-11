@@ -4,7 +4,6 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -51,7 +50,7 @@ fn module_meta(ctx: KeyContext) -> (&'static str, &'static str, IconName) {
         KeyContext::Editor => (
             "Editor",
             "Tabs, file saving, search, navigation & formatting",
-            IconName::File,
+            IconName::FileCode,
         ),
         KeyContext::Terminal => (
             "Terminal",
@@ -63,52 +62,6 @@ fn module_meta(ctx: KeyContext) -> (&'static str, &'static str, IconName) {
             "Repository refresh & source control shortcuts",
             IconName::GitBranch,
         ),
-    }
-}
-
-/// Splits a normalized keystroke like `"ctrl-shift-pageup"` or `"ctrl-,"` into display keycaps.
-fn format_keycaps(keystroke: &str) -> Vec<String> {
-    let trimmed = keystroke.trim();
-    if trimmed.is_empty() {
-        return vec!["Unbound".into()];
-    }
-    let mut caps = Vec::new();
-    for part in trimmed.split('-') {
-        if part.is_empty() {
-            continue;
-        }
-        let label = match part.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => "Ctrl".into(),
-            "shift" => "Shift".into(),
-            "alt" | "option" => "Alt".into(),
-            "cmd" | "super" | "meta" => "Cmd".into(),
-            "tab" => "Tab".into(),
-            "enter" => "Enter".into(),
-            "escape" | "esc" => "Esc".into(),
-            "space" => "Space".into(),
-            "backspace" => "Backspace".into(),
-            "delete" => "Del".into(),
-            "insert" => "Ins".into(),
-            "pageup" => "PgUp".into(),
-            "pagedown" => "PgDn".into(),
-            "home" => "Home".into(),
-            "end" => "End".into(),
-            "up" => "↑".into(),
-            "down" => "↓".into(),
-            "left" => "←".into(),
-            "right" => "→".into(),
-            other if other.len() == 1 => other.to_ascii_uppercase(),
-            other if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) => {
-                other.to_ascii_uppercase()
-            }
-            other => other.to_string(),
-        };
-        caps.push(label);
-    }
-    if caps.is_empty() {
-        vec![trimmed.to_string()]
-    } else {
-        caps
     }
 }
 
@@ -157,7 +110,7 @@ impl SettingsPanel {
         let focus_handle = cx.focus_handle();
         let kb_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search action, description, or keystroke (e.g. ctrl-shift-k)...")
+                .placeholder("Filter by action, description, or keystroke...")
         });
         let kb_edit_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("e.g. ctrl-shift-k")
@@ -193,11 +146,7 @@ impl SettingsPanel {
     }
 
     fn set_theme(&mut self, pref: ThemePreference, window: &mut Window, cx: &mut Context<Self>) {
-        match pref {
-            ThemePreference::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
-            ThemePreference::Light => Theme::change(ThemeMode::Light, Some(window), cx),
-            ThemePreference::System => Theme::sync_system_appearance(Some(window), cx),
-        }
+        crate::ui::apply_handsdown_theme(pref, Some(window), cx);
         self.workbench.update(cx, |wb, cx| {
             wb.config.appearance.theme = pref;
             wb.save_config(cx);
@@ -262,7 +211,8 @@ impl SettingsPanel {
         let muted = theme.muted_foreground;
         let fg = theme.foreground;
         let warning = theme.warning;
-        let list_active = theme.list_active;
+        let list_hover = theme.list_hover;
+        let primary = theme.primary;
 
         let module_conflicts: Vec<&KeybindingConflict> =
             conflicts.iter().filter(|c| c.context == ctx).collect();
@@ -281,19 +231,19 @@ impl SettingsPanel {
                 let action_for_edit = rule.action.clone();
                 let ks_for_edit = rule.keystroke.clone();
                 let desc = rule.description.clone();
-                let keycaps = format_keycaps(&rule.keystroke);
+                let caps_el = crate::ui::keycap_pills(&rule.keystroke, cx.theme());
 
                 h_flex()
                     .id((SharedString::from(format!("kb-row-{title}")), ri))
                     .w_full()
                     .px_3()
-                    .py(px(7.0))
+                    .py(px(8.0))
                     .gap_3()
                     .items_center()
                     .justify_between()
                     .border_t_1()
-                    .border_color(border.opacity(0.45))
-                    .hover(move |s| s.bg(list_active.opacity(0.45)))
+                    .border_color(border.opacity(0.5))
+                    .hover(move |s| s.bg(list_hover))
                     .child(
                         v_flex()
                             .flex_1()
@@ -312,23 +262,16 @@ impl SettingsPanel {
                                             .child(desc),
                                     )
                                     .when(is_conflicting, |d| {
-                                        d.child(
-                                            div()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded_sm()
-                                                .bg(warning.opacity(0.18))
-                                                .border_1()
-                                                .border_color(warning.opacity(0.6))
-                                                .text_xs()
-                                                .text_color(warning)
-                                                .child("Conflict"),
-                                        )
+                                        d.child(crate::ui::pill_badge(
+                                            "Conflict",
+                                            warning,
+                                            warning.opacity(0.16),
+                                        ))
                                     }),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(11.0))
                                     .text_color(muted)
                                     .truncate()
                                     .child(action_id),
@@ -364,7 +307,7 @@ impl SettingsPanel {
                                     .xsmall()
                                     .ghost()
                                     .cursor_pointer()
-                                    .label("Cancel")
+                                    .icon(IconName::X)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.editing_kb_action = None;
                                         cx.notify();
@@ -372,19 +315,16 @@ impl SettingsPanel {
                             )
                             .into_any_element()
                     } else {
-                        let cap_count = keycaps.len();
                         h_flex()
                             .id((SharedString::from(format!("kb-cap-{title}")), ri))
-                            .gap(px(3.0))
-                            .items_center()
                             .px(px(4.0))
                             .py(px(2.0))
-                            .rounded_sm()
+                            .rounded_md()
                             .cursor_pointer()
                             .when(is_conflicting, |d| {
                                 d.border_1().border_color(warning.opacity(0.75))
                             })
-                            .hover(move |s| s.bg(list_active))
+                            .hover(move |s| s.bg(list_hover))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
@@ -397,32 +337,7 @@ impl SettingsPanel {
                                     );
                                 }),
                             )
-                            .children(keycaps.into_iter().enumerate().flat_map(|(ci, cap)| {
-                                let mut els: Vec<AnyElement> = vec![
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded_sm()
-                                        .bg(secondary)
-                                        .border_1()
-                                        .border_color(border)
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(fg)
-                                        .child(cap)
-                                        .into_any_element(),
-                                ];
-                                if ci + 1 < cap_count {
-                                    els.push(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("+")
-                                            .into_any_element(),
-                                    );
-                                }
-                                els
-                            }))
+                            .child(caps_el)
                             .into_any_element()
                     })
                     .into_any_element()
@@ -431,12 +346,13 @@ impl SettingsPanel {
 
         v_flex()
             .w_full()
-            .rounded_md()
+            .rounded_lg()
+            .bg(theme.background)
             .border_1()
             .border_color(if has_module_conflict {
                 warning.opacity(0.65)
             } else {
-                border
+                border.opacity(0.85)
             })
             .overflow_hidden()
             .child(
@@ -453,7 +369,7 @@ impl SettingsPanel {
                             .gap_2()
                             .items_center()
                             .min_w_0()
-                            .child(Icon::new(icon).small().text_color(fg))
+                            .child(Icon::new(icon).xsmall().text_color(primary))
                             .child(
                                 div()
                                     .text_xs()
@@ -463,7 +379,7 @@ impl SettingsPanel {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(11.0))
                                     .text_color(muted)
                                     .truncate()
                                     .child(subtitle),
@@ -474,27 +390,17 @@ impl SettingsPanel {
                             .gap_2()
                             .items_center()
                             .when(has_module_conflict, |d| {
-                                d.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded_sm()
-                                        .bg(warning.opacity(0.18))
-                                        .text_xs()
-                                        .text_color(warning)
-                                        .child(format!("{} conflict(s)", module_conflicts.len())),
-                                )
+                                d.child(crate::ui::pill_badge(
+                                    format!("{} conflict(s)", module_conflicts.len()),
+                                    warning,
+                                    warning.opacity(0.16),
+                                ))
                             })
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded_sm()
-                                    .bg(secondary)
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("{}", rules.len())),
-                            ),
+                            .child(crate::ui::pill_badge(
+                                format!("{}", rules.len()),
+                                muted,
+                                secondary,
+                            )),
                     ),
             )
             .children(rows)
@@ -515,12 +421,13 @@ impl Render for SettingsPanel {
             .unwrap_or_default();
         let kb_filter = self.kb_filter_input.read(cx).value().trim().to_lowercase();
 
-        // Filter keybindings by text query first so tab counts reflect active search
         let matches_query = |k: &KeybindingRule| -> bool {
             if kb_filter.is_empty() {
                 return true;
             }
-            let cap_str = format_keycaps(&k.keystroke).join("+").to_lowercase();
+            let cap_str = crate::ui::split_keycaps(&k.keystroke)
+                .join("+")
+                .to_lowercase();
             k.action.to_lowercase().contains(&kb_filter)
                 || k.keystroke.to_lowercase().contains(&kb_filter)
                 || cap_str.contains(&kb_filter)
@@ -545,7 +452,6 @@ impl Render for SettingsPanel {
         let terminal_cnt = count_for(KeybindingModuleTab::Terminal);
         let git_cnt = count_for(KeybindingModuleTab::Git);
 
-        // Build per-module sections before borrowing theme for the outer layout
         let mut kb_sections: Vec<AnyElement> = Vec::new();
         for module in KEY_MODULES {
             if !self.kb_module_tab.matches(module) {
@@ -569,11 +475,23 @@ impl Render for SettingsPanel {
 
         let theme = cx.theme();
         let bg = theme.background;
+        let card_bg = theme.sidebar;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let border = theme.border;
         let secondary = theme.secondary;
         let warning = theme.warning;
+        let primary = theme.primary;
+        let info = theme.info;
+
+        let seg_theme = crate::ui::segmented_track(theme);
+        let seg_diff = crate::ui::segmented_track(theme);
+        let seg_kb = crate::ui::segmented_track(theme);
+        let sw_ws_sep = crate::ui::toggle_switch("sw-ws-sep", cfg.workspace.separate_by_type, theme);
+        let sw_wrap = crate::ui::toggle_switch("sw-wrap", cfg.editor.word_wrap, theme);
+        let sw_persist = crate::ui::toggle_switch("sw-persist-term", cfg.terminal.persist_history, theme);
+        let sw_diag = crate::ui::toggle_switch("sw-diag", cfg.performance.show_diagnostics, theme);
+        let search_ic = crate::ui::search_icon(theme);
 
         let make_module_tab = |id: &'static str,
                                label: String,
@@ -600,37 +518,132 @@ impl Render for SettingsPanel {
         let tab_terminal = make_module_tab("kb-tab-terminal", format!("Terminal ({terminal_cnt})"), KeybindingModuleTab::Terminal, active_tab, cx);
         let tab_git = make_module_tab("kb-tab-git", format!("Git ({git_cnt})"), KeybindingModuleTab::Git, active_tab, cx);
 
+        let setting_row = |title: &'static str,
+                           desc: &'static str,
+                           control: AnyElement,
+                           top_border: bool|
+         -> AnyElement {
+            h_flex()
+                .w_full()
+                .py(px(10.0))
+                .gap_4()
+                .items_center()
+                .justify_between()
+                .when(top_border, |d| {
+                    d.border_t_1().border_color(border.opacity(0.55))
+                })
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(muted)
+                                .child(desc),
+                        ),
+                )
+                .child(control)
+                .into_any_element()
+        };
+
+        let section_header = |icon: IconName, title: &'static str, subtitle: &'static str| {
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded_md()
+                        .bg(primary.opacity(0.14))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(icon).xsmall().text_color(primary)),
+                )
+                .child(
+                    v_flex()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(muted)
+                                .child(subtitle),
+                        ),
+                )
+        };
+
         div()
             .size_full()
             .overflow_y_scrollbar()
             .id("settings-scroll")
             .bg(bg)
             .text_color(fg)
-            .p_4()
+            .px_6()
+            .py_5()
             .child(
                 v_flex()
-                    .gap_4()
-                    .max_w(px(900.0))
-                    // 1. Appearance
+                    .gap_5()
+                    .max_w(px(880.0))
+                    // Page Title
                     .child(
                         v_flex()
-                            .p_3()
-                            .gap_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(border)
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Appearance"))
+                            .gap(px(3.0))
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(div().text_xs().text_color(muted).child("Theme:"))
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Appearance, workspace behavior, quick commands, diagnostics & keyboard shortcuts"),
+                            ),
+                    )
+                    // 1. Appearance Card
+                    .child(
+                        v_flex()
+                            .p_4()
+                            .gap_2()
+                            .rounded_xl()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border.opacity(0.85))
+                            .child(section_header(
+                                IconName::Palette,
+                                "Appearance",
+                                "Choose how HandsDown surfaces and accents render",
+                            ))
+                            .child(setting_row(
+                                "Color Theme",
+                                "Obsidian Slate dark mode, Clean Studio light mode, or follow OS",
+                                seg_theme
                                     .child(
                                         Button::new("set-th-dark")
                                             .xsmall()
                                             .cursor_pointer()
                                             .when(cfg.appearance.theme == ThemePreference::Dark, |b| b.primary())
-                                            .when(cfg.appearance.theme != ThemePreference::Dark, |b| b.outline())
+                                            .when(cfg.appearance.theme != ThemePreference::Dark, |b| b.ghost())
+                                            .icon(IconName::Moon)
                                             .label("Dark")
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.set_theme(ThemePreference::Dark, w, cx);
@@ -641,7 +654,8 @@ impl Render for SettingsPanel {
                                             .xsmall()
                                             .cursor_pointer()
                                             .when(cfg.appearance.theme == ThemePreference::Light, |b| b.primary())
-                                            .when(cfg.appearance.theme != ThemePreference::Light, |b| b.outline())
+                                            .when(cfg.appearance.theme != ThemePreference::Light, |b| b.ghost())
+                                            .icon(IconName::Sun)
                                             .label("Light")
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.set_theme(ThemePreference::Light, w, cx);
@@ -652,143 +666,191 @@ impl Render for SettingsPanel {
                                             .xsmall()
                                             .cursor_pointer()
                                             .when(cfg.appearance.theme == ThemePreference::System, |b| b.primary())
-                                            .when(cfg.appearance.theme != ThemePreference::System, |b| b.outline())
+                                            .when(cfg.appearance.theme != ThemePreference::System, |b| b.ghost())
                                             .label("System")
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.set_theme(ThemePreference::System, w, cx);
                                             })),
-                                    ),
-                            ),
+                                    )
+                                    .into_any_element(),
+                                false,
+                            )),
                     )
-                    // 2. Editor, Git, Terminal & Storage
+                    // 2. Workspace, Editor, Terminal & Git Preferences Card
                     .child(
                         v_flex()
-                            .p_3()
-                            .gap_2()
-                            .rounded_md()
+                            .p_4()
+                            .gap_1()
+                            .rounded_xl()
+                            .bg(card_bg)
                             .border_1()
-                            .border_color(border)
+                            .border_color(border.opacity(0.85))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Editor, Terminal, Git & Storage"),
+                                    .pb_2()
+                                    .child(section_header(
+                                        IconName::SlidersHorizontal,
+                                        "Preferences",
+                                        "Workspace layout, code editor, diff viewer & terminal persistence",
+                                    )),
                             )
+                            .child(setting_row(
+                                "Separate Workspaces by Type",
+                                "Group Directory Workspaces and Terminal-only Workspaces into separate sections",
+                                sw_ws_sep
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.workbench.update(cx, |wb, cx| {
+                                                wb.config.workspace.separate_by_type =
+                                                    !wb.config.workspace.separate_by_type;
+                                                wb.save_config(cx);
+                                            });
+                                        }),
+                                    )
+                                    .into_any_element(),
+                                false,
+                            ))
+                            .child(setting_row(
+                                "Editor Word Wrap",
+                                "Soft-wrap long lines inside code editor buffers",
+                                sw_wrap
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.workbench.update(cx, |wb, cx| {
+                                                wb.config.editor.word_wrap =
+                                                    !wb.config.editor.word_wrap;
+                                                wb.save_config(cx);
+                                            });
+                                        }),
+                                    )
+                                    .into_any_element(),
+                                true,
+                            ))
+                            .child(setting_row(
+                                "Default Diff Layout",
+                                "Preferred layout when opening Git file diffs and revision comparisons",
+                                seg_diff
+                                    .child(
+                                        Button::new("set-diff-sbs")
+                                            .xsmall()
+                                            .cursor_pointer()
+                                            .when(cfg.git.default_diff_mode == DiffViewMode::SideBySide, |b| b.primary())
+                                            .when(cfg.git.default_diff_mode != DiffViewMode::SideBySide, |b| b.ghost())
+                                            .label("Side-by-Side")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.workbench.update(cx, |wb, cx| {
+                                                    wb.config.git.default_diff_mode = DiffViewMode::SideBySide;
+                                                    wb.save_config(cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("set-diff-uni")
+                                            .xsmall()
+                                            .cursor_pointer()
+                                            .when(cfg.git.default_diff_mode == DiffViewMode::Unified, |b| b.primary())
+                                            .when(cfg.git.default_diff_mode != DiffViewMode::Unified, |b| b.ghost())
+                                            .label("Unified")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.workbench.update(cx, |wb, cx| {
+                                                    wb.config.git.default_diff_mode = DiffViewMode::Unified;
+                                                    wb.save_config(cx);
+                                                });
+                                            })),
+                                    )
+                                    .into_any_element(),
+                                true,
+                            ))
+                            .child(setting_row(
+                                "Persist Terminal Scrollback Snapshots",
+                                "Save reflow-preserving terminal output snapshots across restarts",
+                                sw_persist
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.workbench.update(cx, |wb, cx| {
+                                                wb.config.terminal.persist_history =
+                                                    !wb.config.terminal.persist_history;
+                                                wb.save_config(cx);
+                                            });
+                                        }),
+                                    )
+                                    .into_any_element(),
+                                true,
+                            ))
+                            .child(setting_row(
+                                "Status Bar Performance Diagnostics",
+                                "Display boot time, directory cache size, and active terminal counts in the status bar",
+                                sw_diag
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.workbench.update(cx, |wb, cx| {
+                                                wb.config.performance.show_diagnostics =
+                                                    !wb.config.performance.show_diagnostics;
+                                                wb.save_config(cx);
+                                            });
+                                        }),
+                                    )
+                                    .into_any_element(),
+                                true,
+                            )),
+                    )
+                    // 3. Performance & Storage Diagnostics Card
+                    .child(
+                        v_flex()
+                            .p_4()
+                            .gap_3()
+                            .rounded_xl()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border.opacity(0.85))
+                            .child(section_header(
+                                IconName::Activity,
+                                "Diagnostics & Storage",
+                                "Live runtime metrics, performance trace log, and terminal snapshot storage",
+                            ))
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .flex_wrap()
-                                    .child(
-                                        Button::new("set-ws-sep")
-                                            .xsmall()
-                                            .outline()
-                                            .cursor_pointer()
-                                            .label(format!(
-                                                "Separate Workspaces by Type (Dir/Term): {}",
-                                                if cfg.workspace.separate_by_type { "ON" } else { "OFF" }
-                                            ))
-                                            .tooltip("Toggle whether Directory Workspaces and Terminal-only Workspaces are grouped separately in Workspace lists")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workbench.update(cx, |wb, cx| {
-                                                    wb.config.workspace.separate_by_type =
-                                                        !wb.config.workspace.separate_by_type;
-                                                    wb.save_config(cx);
-                                                });
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("set-wrap")
-                                            .xsmall()
-                                            .outline()
-                                            .cursor_pointer()
-                                            .label(format!(
-                                                "Word Wrap: {}",
-                                                if cfg.editor.word_wrap { "ON" } else { "OFF" }
-                                            ))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workbench.update(cx, |wb, cx| {
-                                                    wb.config.editor.word_wrap = !wb.config.editor.word_wrap;
-                                                    wb.save_config(cx);
-                                                });
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("set-diff")
-                                            .xsmall()
-                                            .outline()
-                                            .cursor_pointer()
-                                            .label(format!("Default Diff: {:?}", cfg.git.default_diff_mode))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workbench.update(cx, |wb, cx| {
-                                                    wb.config.git.default_diff_mode = match wb.config.git.default_diff_mode {
-                                                        DiffViewMode::SideBySide => DiffViewMode::Unified,
-                                                        DiffViewMode::Unified => DiffViewMode::SideBySide,
-                                                    };
-                                                    wb.save_config(cx);
-                                                });
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("set-persist-term")
-                                            .xsmall()
-                                            .outline()
-                                            .cursor_pointer()
-                                            .label(format!(
-                                                "Persist Terminal History: {}",
-                                                if cfg.terminal.persist_history { "ON" } else { "OFF" }
-                                            ))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workbench.update(cx, |wb, cx| {
-                                                    wb.config.terminal.persist_history = !wb.config.terminal.persist_history;
-                                                    wb.save_config(cx);
-                                                });
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("set-clear-saved-hist")
-                                            .xsmall()
-                                            .danger()
-                                            .cursor_pointer()
-                                            .label("Clear All Saved Terminal History")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let _ = hd_terminal::clear_all_snapshots(&hd_terminal::snapshot_dir());
-                                                this.workbench.update(cx, |wb, cx| {
-                                                    wb.set_status("Cleared all saved terminal snapshots", cx);
-                                                });
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("set-diag")
-                                            .xsmall()
-                                            .outline()
-                                            .cursor_pointer()
-                                            .label(format!(
-                                                "Diagnostics Bar: {}",
-                                                if cfg.performance.show_diagnostics { "ON" } else { "OFF" }
-                                            ))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workbench.update(cx, |wb, cx| {
-                                                    wb.config.performance.show_diagnostics = !wb.config.performance.show_diagnostics;
-                                                    wb.save_config(cx);
-                                                });
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!(
-                                        "Diagnostics — Startup: {}ms • Dir Cache: {} entries ({} KB, hits {}, misses {}) • Quick Open: {} files • Watcher batches: {} • Open Editors: {} • Active Terminals: {}",
-                                        diag.startup_ms,
-                                        diag.dir_cache.entries,
-                                        diag.dir_cache.approx_bytes / 1024,
-                                        diag.dir_cache.hits,
-                                        diag.dir_cache.misses,
-                                        diag.quick_open_entries,
-                                        diag.watcher_batches,
-                                        diag.open_editors,
-                                        diag.active_terminals
+                                    .child(crate::ui::pill_badge(
+                                        format!("Startup {} ms", diag.startup_ms),
+                                        info,
+                                        info.opacity(0.14),
+                                    ))
+                                    .child(crate::ui::pill_badge(
+                                        format!(
+                                            "Dir Cache: {} ({} KB · {} hits / {} miss)",
+                                            diag.dir_cache.entries,
+                                            diag.dir_cache.approx_bytes / 1024,
+                                            diag.dir_cache.hits,
+                                            diag.dir_cache.misses
+                                        ),
+                                        fg,
+                                        secondary,
+                                    ))
+                                    .child(crate::ui::pill_badge(
+                                        format!("Quick Open: {} files", diag.quick_open_entries),
+                                        fg,
+                                        secondary,
+                                    ))
+                                    .child(crate::ui::pill_badge(
+                                        format!("Watchers: {}", diag.watcher_batches),
+                                        fg,
+                                        secondary,
+                                    ))
+                                    .child(crate::ui::pill_badge(
+                                        format!("Editors: {}", diag.open_editors),
+                                        fg,
+                                        secondary,
+                                    ))
+                                    .child(crate::ui::pill_badge(
+                                        format!("Terminals: {}", diag.active_terminals),
+                                        fg,
+                                        secondary,
                                     )),
                             )
                             .child({
@@ -796,61 +858,87 @@ impl Render for SettingsPanel {
                                 let log_open = log_path.clone();
                                 let log_copy = log_path.to_string_lossy().to_string();
                                 h_flex()
-                                    .gap_2()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(border.opacity(0.55))
+                                    .justify_between()
                                     .items_center()
+                                    .gap_2()
                                     .flex_wrap()
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(11.0))
                                             .text_color(muted)
-                                            .child(format!("Perf Log: {}", log_path.display())),
+                                            .truncate()
+                                            .child(format!("Log: {}", log_path.display())),
                                     )
                                     .child(
-                                        Button::new("set-open-log")
-                                            .xsmall()
-                                            .outline()
-                                            .cursor_pointer()
-                                            .label("Open Log")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.workbench.update(cx, |wb, cx| {
-                                                    wb.open_file(log_open.clone(), None, cx);
-                                                });
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("set-copy-log")
-                                            .xsmall()
-                                            .ghost()
-                                            .cursor_pointer()
-                                            .label("Copy Path")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    log_copy.clone(),
-                                                ));
-                                                this.workbench.update(cx, |wb, cx| {
-                                                    wb.set_status("Copied perf log path", cx);
-                                                });
-                                            })),
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                Button::new("set-open-log")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .cursor_pointer()
+                                                    .label("Open Log")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.workbench.update(cx, |wb, cx| {
+                                                            wb.open_file(log_open.clone(), None, cx);
+                                                        });
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("set-copy-log")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .cursor_pointer()
+                                                    .icon(IconName::Copy)
+                                                    .label("Copy Path")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                                            log_copy.clone(),
+                                                        ));
+                                                        this.workbench.update(cx, |wb, cx| {
+                                                            wb.set_status("Copied perf log path", cx);
+                                                        });
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("set-clear-saved-hist")
+                                                    .xsmall()
+                                                    .danger()
+                                                    .cursor_pointer()
+                                                    .icon(IconName::Eraser)
+                                                    .label("Clear Snapshots")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let _ = hd_terminal::clear_all_snapshots(&hd_terminal::snapshot_dir());
+                                                        this.workbench.update(cx, |wb, cx| {
+                                                            wb.set_status("Cleared all saved terminal snapshots", cx);
+                                                        });
+                                                    })),
+                                            ),
                                     )
                             }),
                     )
-                    // 3. Workspace Quick Commands
+                    // 4. Workspace Quick Commands Card
                     .child(
                         v_flex()
-                            .p_3()
-                            .gap_2()
-                            .rounded_md()
+                            .p_4()
+                            .gap_3()
+                            .rounded_xl()
+                            .bg(card_bg)
                             .border_1()
-                            .border_color(border)
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Workspace Quick Commands (Manual Execution Only)"),
-                            )
+                            .border_color(border.opacity(0.85))
+                            .child(section_header(
+                                IconName::Terminal,
+                                "Workspace Quick Commands",
+                                "Saved per focused workspace — executed manually on demand",
+                            ))
                             .child(
                                 h_flex()
                                     .gap_2()
+                                    .items_center()
                                     .child(div().w(px(160.0)).child(Input::new(&self.cmd_name_input).small()))
                                     .child(div().flex_1().child(Input::new(&self.cmd_body_input).small()))
                                     .child(
@@ -858,6 +946,7 @@ impl Render for SettingsPanel {
                                             .xsmall()
                                             .primary()
                                             .cursor_pointer()
+                                            .icon(IconName::Plus)
                                             .label("Add")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let name = this.cmd_name_input.read(cx).value().trim().to_string();
@@ -890,14 +979,31 @@ impl Render for SettingsPanel {
                                 h_flex()
                                     .justify_between()
                                     .items_center()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(secondary)
+                                    .px_3()
+                                    .py(px(6.0))
+                                    .rounded_lg()
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(border.opacity(0.65))
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .child(format!("{} — {}", q.name, q.command)),
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(fg)
+                                                    .child(q.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(muted)
+                                                    .truncate()
+                                                    .child(q.command),
+                                            ),
                                     )
                                     .child(
                                         h_flex()
@@ -907,6 +1013,7 @@ impl Render for SettingsPanel {
                                                     .xsmall()
                                                     .primary()
                                                     .cursor_pointer()
+                                                    .icon(IconName::Play)
                                                     .label("Run")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.workbench.update(cx, |_, cx| {
@@ -922,7 +1029,7 @@ impl Render for SettingsPanel {
                                                     .xsmall()
                                                     .outline()
                                                     .cursor_pointer()
-                                                    .label("Run New Tab")
+                                                    .label("New Tab")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.workbench.update(cx, |_, cx| {
                                                             cx.emit(WorkbenchEvent::RunCommandInTerminal {
@@ -935,39 +1042,30 @@ impl Render for SettingsPanel {
                                     )
                             })),
                     )
-                    // 4. Keybindings (Separated by Module: Global / Editor / Terminal / Git)
+                    // 5. Keybindings Card (Module-Separated: Global / Editor / Terminal / Git)
                     .child(
                         v_flex()
-                            .p_3()
+                            .p_4()
                             .gap_3()
-                            .rounded_md()
+                            .rounded_xl()
+                            .bg(card_bg)
                             .border_1()
-                            .border_color(border)
+                            .border_color(border.opacity(0.85))
                             .child(
                                 h_flex()
                                     .justify_between()
                                     .items_center()
-                                    .child(
-                                        v_flex()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("Keybindings"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child("Grouped by focus context — click any keycap to customize"),
-                                            ),
-                                    )
+                                    .child(section_header(
+                                        IconName::Keyboard,
+                                        "Keybindings",
+                                        "Grouped by focus context — click any keycap to customize",
+                                    ))
                                     .child(
                                         Button::new("kb-reset")
                                             .xsmall()
                                             .outline()
                                             .cursor_pointer()
+                                            .icon(IconName::RotateCcw)
                                             .label("Reset Defaults")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.editing_kb_action = None;
@@ -983,7 +1081,6 @@ impl Render for SettingsPanel {
                                             })),
                                     ),
                             )
-                            // Module filter bar + search box
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -991,13 +1088,7 @@ impl Render for SettingsPanel {
                                     .justify_between()
                                     .flex_wrap()
                                     .child(
-                                        h_flex()
-                                            .p(px(2.0))
-                                            .gap(px(2.0))
-                                            .rounded_md()
-                                            .bg(secondary)
-                                            .border_1()
-                                            .border_color(border)
+                                        seg_kb
                                             .child(tab_all)
                                             .child(tab_global)
                                             .child(tab_editor)
@@ -1005,24 +1096,31 @@ impl Render for SettingsPanel {
                                             .child(tab_git),
                                     )
                                     .child(
-                                        div()
+                                        h_flex()
                                             .w(px(280.0))
-                                            .child(Input::new(&self.kb_filter_input).small()),
+                                            .gap_2()
+                                            .items_center()
+                                            .child(search_ic)
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .child(Input::new(&self.kb_filter_input).small()),
+                                            ),
                                     ),
                             )
                             .when(!conflicts.is_empty(), |d| {
                                 d.child(
                                     h_flex()
                                         .px_3()
-                                        .py(px(6.0))
-                                        .rounded_sm()
+                                        .py(px(7.0))
+                                        .rounded_lg()
                                         .bg(warning.opacity(0.14))
                                         .border_1()
                                         .border_color(warning.opacity(0.5))
                                         .text_xs()
                                         .text_color(warning)
                                         .child(format!(
-                                            "{} keybinding conflict(s) detected within the same module — click a highlighted binding to resolve.",
+                                            "{} keybinding conflict(s) detected within the same module — click a highlighted keycap to resolve.",
                                             conflicts.len()
                                         )),
                                 )
